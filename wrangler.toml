@@ -1,0 +1,19 @@
+name = "lianggong-model-catalog"
+main = "src/index.ts"
+compatibility_date = "2026-11-29"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "lianggong-model-catalog"
+database_id = "07d7b973-adea-4a7c-8eaa-f889fdf1d34f"
+migrations_dir = "migrations"
+
+[vars]
+CORS_ORIGIN = "*"
+MODELSCOPE_BASE_URL = "https://www.modelscope.cn"
+
+[triggers]
+crons = [
+  "0 19 * * *",
+  "0 20 * * SUN"
+]
