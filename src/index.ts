@@ -13,9 +13,19 @@ function json(
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "GET, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
-      "Cache-Control": "public, max-age=60"
+      "Cache-Control": "no-store"
     }
   });
+}
+
+function parseJson(value: unknown, fallback: unknown = []) {
+  if (typeof value !== "string") return fallback;
+
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
 }
 
 function getMonday(date: Date): string {
@@ -28,9 +38,17 @@ function getMonday(date: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+// 兼容当前 D1 sync_logs 实际结构
 async function getLastSync(env: Env) {
   return env.DB.prepare(`
-    SELECT status, message, scanned, saved, failed, created_at
+    SELECT
+      id,
+      status,
+      message,
+      scanned,
+      imported AS saved,
+      started_at AS created_at,
+      finished_at
     FROM sync_logs
     ORDER BY id DESC
     LIMIT 1
@@ -58,7 +76,10 @@ async function getModels(env: Env, url: URL) {
   const values: (string | number)[] = [];
 
   if (keyword) {
-    conditions.push("(name LIKE ? OR description LIKE ? OR id LIKE ?)");
+    conditions.push(
+      "(name LIKE ? OR description LIKE ? OR id LIKE ?)"
+    );
+
     const q = `%${keyword}%`;
     values.push(q, q, q);
   }
@@ -70,11 +91,12 @@ async function getModels(env: Env, url: URL) {
 
   const where = conditions.join(" AND ");
 
-  const orderBy = sort === "likes"
-    ? "likes DESC"
-    : sort === "newest"
-      ? "synced_at DESC"
-      : "downloads DESC";
+  const orderBy =
+    sort === "likes"
+      ? "likes DESC"
+      : sort === "newest"
+        ? "synced_at DESC"
+        : "downloads DESC";
 
   const count = await env.DB.prepare(`
     SELECT COUNT(*) AS total
@@ -84,19 +106,29 @@ async function getModels(env: Env, url: URL) {
 
   const result = await env.DB.prepare(`
     SELECT
-      id, name, owner, repo, description,
-      downloads, likes, license, tags,
-      model_url, has_gguf, updated_at, synced_at
+      id,
+      name,
+      owner,
+      repo,
+      description,
+      downloads,
+      likes,
+      license,
+      tags,
+      model_url,
+      has_gguf,
+      updated_at,
+      synced_at
     FROM models
     WHERE ${where}
     ORDER BY ${orderBy}
     LIMIT ? OFFSET ?
-  `).bind(...values, limit, offset).all();
+  `).bind(...values, limit, offset).all<any>();
 
   return {
     models: result.results.map((item: any) => ({
       ...item,
-      tags: JSON.parse(item.tags || "[]"),
+      tags: parseJson(item.tags),
       has_gguf: Boolean(item.has_gguf),
       opinions: []
     })),
@@ -104,14 +136,17 @@ async function getModels(env: Env, url: URL) {
       page,
       limit,
       total: count?.total || 0,
-      totalPages: Math.ceil((count?.total || 0) / limit)
+      totalPages: Math.ceil(
+        (count?.total || 0) / limit
+      )
     }
   };
 }
 
 async function getModelDetail(env: Env, id: string) {
   const model = await env.DB.prepare(`
-    SELECT * FROM models
+    SELECT *
+    FROM models
     WHERE id = ? AND has_gguf = 1
   `).bind(id).first<any>();
 
@@ -120,15 +155,18 @@ async function getModelDetail(env: Env, id: string) {
   }
 
   const files = await env.DB.prepare(`
-    SELECT filename, size, download_url
+    SELECT
+      filename,
+      size,
+      download_url
     FROM model_files
     WHERE model_id = ?
     ORDER BY filename ASC
-  `).bind(id).all();
+  `).bind(id).all<any>();
 
   return {
     ...model,
-    tags: JSON.parse(model.tags || "[]"),
+    tags: parseJson(model.tags),
     has_gguf: Boolean(model.has_gguf),
     files: files.results,
     opinions: []
@@ -156,7 +194,8 @@ async function getWeeklyHot(env: Env) {
       m.tags,
       m.model_url
     FROM weekly_hot w
-    INNER JOIN models m ON m.id = w.model_id
+    INNER JOIN models m
+      ON m.id = w.model_id
     WHERE w.week_start = ?
     ORDER BY w.rank ASC
     LIMIT 10
@@ -167,7 +206,7 @@ async function getWeeklyHot(env: Env) {
     updatedAt: result.results[0]?.created_at || null,
     models: result.results.map((item: any) => ({
       ...item,
-      tags: JSON.parse(item.tags || "[]")
+      tags: parseJson(item.tags)
     }))
   };
 }
@@ -175,12 +214,13 @@ async function getWeeklyHot(env: Env) {
 async function calculateWeeklyHot(env: Env) {
   const weekStart = getMonday(new Date());
 
-  // 统计本周周一至当前日期的每日数据。
   const rows = await env.DB.prepare(`
     SELECT
       model_id,
-      MAX(downloads) - MIN(downloads) AS weekly_downloads,
-      MAX(likes) - MIN(likes) AS weekly_likes,
+      MAX(downloads) - MIN(downloads)
+        AS weekly_downloads,
+      MAX(likes) - MIN(likes)
+        AS weekly_likes,
       COUNT(*) AS sample_days
     FROM model_stats_daily
     WHERE stat_date >= ?
@@ -189,22 +229,27 @@ async function calculateWeeklyHot(env: Env) {
   `).bind(weekStart).all<any>();
 
   await env.DB.prepare(`
-    DELETE FROM weekly_hot WHERE week_start = ?
+    DELETE FROM weekly_hot
+    WHERE week_start = ?
   `).bind(weekStart).run();
 
   const sorted = rows.results
     .map((row: any) => {
-      const downloads = Math.max(0, Number(row.weekly_downloads || 0));
-      const likes = Math.max(0, Number(row.weekly_likes || 0));
+      const downloads = Math.max(
+        0,
+        Number(row.weekly_downloads || 0)
+      );
 
-      // 下载增长权重 1，点赞增长权重 3。
-      const score = downloads + likes * 3;
+      const likes = Math.max(
+        0,
+        Number(row.weekly_likes || 0)
+      );
 
       return {
         model_id: row.model_id,
         downloads,
         likes,
-        score,
+        score: downloads + likes * 3,
         sample_days: Number(row.sample_days || 0)
       };
     })
@@ -220,9 +265,13 @@ async function calculateWeeklyHot(env: Env) {
 
     await env.DB.prepare(`
       INSERT INTO weekly_hot (
-        model_id, week_start,
-        weekly_downloads, weekly_likes,
-        score, rank, reason
+        model_id,
+        week_start,
+        weekly_downloads,
+        weekly_likes,
+        score,
+        rank,
+        reason
       )
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).bind(
@@ -262,14 +311,18 @@ async function handleRequest(
   }
 
   if (request.method !== "GET") {
-    return json({ error: "Method not allowed" }, 405, origin);
+    return json(
+      { error: "Method not allowed" },
+      405,
+      origin
+    );
   }
 
   try {
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.0.0",
+        version: "1.0.1",
         anonymousCollection: true,
         routes: [
           "/api/models",
@@ -282,10 +335,11 @@ async function handleRequest(
 
     if (path === "/api/models") {
       const data = await getModels(env, url);
+
       const lastSyncedAt = await env.DB.prepare(`
         SELECT MAX(synced_at) AS lastSyncedAt
         FROM models
-      `).first();
+      `).first<any>();
 
       return json({
         ...data,
@@ -294,7 +348,11 @@ async function handleRequest(
     }
 
     if (path === "/api/models/weekly-hot") {
-      return json(await getWeeklyHot(env), 200, origin);
+      return json(
+        await getWeeklyHot(env),
+        200,
+        origin
+      );
     }
 
     if (path === "/api/models/sync-status") {
@@ -313,14 +371,21 @@ async function handleRequest(
       const model = await getModelDetail(env, id);
 
       if (!model) {
-        return json({ error: "Model not found" }, 404, origin);
+        return json(
+          { error: "Model not found" },
+          404,
+          origin
+        );
       }
 
       return json({ model }, 200, origin);
     }
 
     return json({ error: "Not found" }, 404, origin);
+
   } catch (error) {
+    console.error("API error:", error);
+
     return json({
       error: error instanceof Error
         ? error.message
@@ -330,7 +395,10 @@ async function handleRequest(
 }
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
+  fetch(
+    request: Request,
+    env: Env
+  ): Promise<Response> {
     return handleRequest(request, env);
   },
 
@@ -342,16 +410,27 @@ export default {
 
     if (controller.cron === "0 19 * * *") {
       const result = await syncCatalog(env);
-      console.log("Daily sync:", JSON.stringify(result));
+      console.log(
+        "Daily sync:",
+        JSON.stringify(result)
+      );
       return;
     }
 
     if (controller.cron === "0 20 * * SUN") {
       const syncResult = await syncCatalog(env);
-      console.log("Weekly pre-sync:", JSON.stringify(syncResult));
+
+      console.log(
+        "Weekly pre-sync:",
+        JSON.stringify(syncResult)
+      );
 
       const hotResult = await calculateWeeklyHot(env);
-      console.log("Weekly hot:", JSON.stringify(hotResult));
+
+      console.log(
+        "Weekly hot:",
+        JSON.stringify(hotResult)
+      );
     }
   }
 };
