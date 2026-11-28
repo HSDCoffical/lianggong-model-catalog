@@ -153,7 +153,7 @@ export async function syncCatalog(
 
   const baseUrl =
     env.MODELSCOPE_BASE_URL ||
-    "https://www.modelscope.cn";
+    "https://www.modelscope.cn/models";
 
   try {
     // 第一阶段：最多采集前三页，每页最多 50 个模型。
