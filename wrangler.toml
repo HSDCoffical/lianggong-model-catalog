@@ -10,7 +10,7 @@ migrations_dir = "migrations"
 
 [vars]
 CORS_ORIGIN = "*"
-MODELSCOPE_BASE_URL = "https://www.modelscope.cn"
+MODELSCOPE_BASE_URL = "https://www.modelscope.cn/models"
 
 [triggers]
 crons = [
