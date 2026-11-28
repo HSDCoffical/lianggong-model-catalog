@@ -1,0 +1,357 @@
+import type { Env } from "./types";
+import { syncCatalog } from "./sync";
+
+function json(
+  data: unknown,
+  status = 200,
+  origin = "*"
+): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Cache-Control": "public, max-age=60"
+    }
+  });
+}
+
+function getMonday(date: Date): string {
+  const d = new Date(date);
+  const day = d.getUTCDay() || 7;
+
+  d.setUTCDate(d.getUTCDate() - day + 1);
+  d.setUTCHours(0, 0, 0, 0);
+
+  return d.toISOString().slice(0, 10);
+}
+
+async function getLastSync(env: Env) {
+  return env.DB.prepare(`
+    SELECT status, message, scanned, saved, failed, created_at
+    FROM sync_logs
+    ORDER BY id DESC
+    LIMIT 1
+  `).first();
+}
+
+async function getModels(env: Env, url: URL) {
+  const keyword = (url.searchParams.get("q") || "").trim();
+  const sort = url.searchParams.get("sort") || "downloads";
+  const tag = (url.searchParams.get("tag") || "").trim();
+
+  const page = Math.max(
+    1,
+    Number(url.searchParams.get("page") || 1)
+  );
+
+  const limit = Math.min(
+    50,
+    Math.max(1, Number(url.searchParams.get("limit") || 20))
+  );
+
+  const offset = (page - 1) * limit;
+
+  const conditions: string[] = ["has_gguf = 1"];
+  const values: (string | number)[] = [];
+
+  if (keyword) {
+    conditions.push("(name LIKE ? OR description LIKE ? OR id LIKE ?)");
+    const q = `%${keyword}%`;
+    values.push(q, q, q);
+  }
+
+  if (tag) {
+    conditions.push("tags LIKE ?");
+    values.push(`%${tag}%`);
+  }
+
+  const where = conditions.join(" AND ");
+
+  const orderBy = sort === "likes"
+    ? "likes DESC"
+    : sort === "newest"
+      ? "synced_at DESC"
+      : "downloads DESC";
+
+  const count = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM models
+    WHERE ${where}
+  `).bind(...values).first<{ total: number }>();
+
+  const result = await env.DB.prepare(`
+    SELECT
+      id, name, owner, repo, description,
+      downloads, likes, license, tags,
+      model_url, has_gguf, updated_at, synced_at
+    FROM models
+    WHERE ${where}
+    ORDER BY ${orderBy}
+    LIMIT ? OFFSET ?
+  `).bind(...values, limit, offset).all();
+
+  return {
+    models: result.results.map((item: any) => ({
+      ...item,
+      tags: JSON.parse(item.tags || "[]"),
+      has_gguf: Boolean(item.has_gguf),
+      opinions: []
+    })),
+    pagination: {
+      page,
+      limit,
+      total: count?.total || 0,
+      totalPages: Math.ceil((count?.total || 0) / limit)
+    }
+  };
+}
+
+async function getModelDetail(env: Env, id: string) {
+  const model = await env.DB.prepare(`
+    SELECT * FROM models
+    WHERE id = ? AND has_gguf = 1
+  `).bind(id).first<any>();
+
+  if (!model) {
+    return null;
+  }
+
+  const files = await env.DB.prepare(`
+    SELECT filename, size, download_url
+    FROM model_files
+    WHERE model_id = ?
+    ORDER BY filename ASC
+  `).bind(id).all();
+
+  return {
+    ...model,
+    tags: JSON.parse(model.tags || "[]"),
+    has_gguf: Boolean(model.has_gguf),
+    files: files.results,
+    opinions: []
+  };
+}
+
+async function getWeeklyHot(env: Env) {
+  const weekStart = getMonday(new Date());
+
+  const result = await env.DB.prepare(`
+    SELECT
+      w.model_id,
+      w.week_start,
+      w.weekly_downloads,
+      w.weekly_likes,
+      w.score,
+      w.rank,
+      w.reason,
+      w.created_at,
+      m.name,
+      m.owner,
+      m.repo,
+      m.description,
+      m.license,
+      m.tags,
+      m.model_url
+    FROM weekly_hot w
+    INNER JOIN models m ON m.id = w.model_id
+    WHERE w.week_start = ?
+    ORDER BY w.rank ASC
+    LIMIT 10
+  `).bind(weekStart).all<any>();
+
+  return {
+    week: weekStart,
+    updatedAt: result.results[0]?.created_at || null,
+    models: result.results.map((item: any) => ({
+      ...item,
+      tags: JSON.parse(item.tags || "[]")
+    }))
+  };
+}
+
+async function calculateWeeklyHot(env: Env) {
+  const weekStart = getMonday(new Date());
+
+  // 统计本周周一至当前日期的每日数据。
+  const rows = await env.DB.prepare(`
+    SELECT
+      model_id,
+      MAX(downloads) - MIN(downloads) AS weekly_downloads,
+      MAX(likes) - MIN(likes) AS weekly_likes,
+      COUNT(*) AS sample_days
+    FROM model_stats_daily
+    WHERE stat_date >= ?
+    GROUP BY model_id
+    HAVING sample_days >= 2
+  `).bind(weekStart).all<any>();
+
+  await env.DB.prepare(`
+    DELETE FROM weekly_hot WHERE week_start = ?
+  `).bind(weekStart).run();
+
+  const sorted = rows.results
+    .map((row: any) => {
+      const downloads = Math.max(0, Number(row.weekly_downloads || 0));
+      const likes = Math.max(0, Number(row.weekly_likes || 0));
+
+      // 下载增长权重 1，点赞增长权重 3。
+      const score = downloads + likes * 3;
+
+      return {
+        model_id: row.model_id,
+        downloads,
+        likes,
+        score,
+        sample_days: Number(row.sample_days || 0)
+      };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10);
+
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+
+    const reason = item.sample_days < 7
+      ? "本周数据尚未满 7 天，排名为阶段性统计"
+      : `本周新增下载 ${item.downloads} 次，新增点赞 ${item.likes} 次`;
+
+    await env.DB.prepare(`
+      INSERT INTO weekly_hot (
+        model_id, week_start,
+        weekly_downloads, weekly_likes,
+        score, rank, reason
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      item.model_id,
+      weekStart,
+      item.downloads,
+      item.likes,
+      item.score,
+      i + 1,
+      reason
+    ).run();
+  }
+
+  return {
+    week: weekStart,
+    count: sorted.length
+  };
+}
+
+async function handleRequest(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const url = new URL(request.url);
+  const origin = env.CORS_ORIGIN || "*";
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type"
+      }
+    });
+  }
+
+  if (request.method !== "GET") {
+    return json({ error: "Method not allowed" }, 405, origin);
+  }
+
+  try {
+    if (path === "/") {
+      return json({
+        name: "凉宫数据模型目录 API",
+        version: "1.0.0",
+        anonymousCollection: true,
+        routes: [
+          "/api/models",
+          "/api/models/weekly-hot",
+          "/api/models/sync-status",
+          "/api/models/:id"
+        ]
+      }, 200, origin);
+    }
+
+    if (path === "/api/models") {
+      const data = await getModels(env, url);
+      const lastSyncedAt = await env.DB.prepare(`
+        SELECT MAX(synced_at) AS lastSyncedAt
+        FROM models
+      `).first();
+
+      return json({
+        ...data,
+        lastSyncedAt: lastSyncedAt?.lastSyncedAt || null
+      }, 200, origin);
+    }
+
+    if (path === "/api/models/weekly-hot") {
+      return json(await getWeeklyHot(env), 200, origin);
+    }
+
+    if (path === "/api/models/sync-status") {
+      return json({
+        lastSync: await getLastSync(env),
+        anonymous: true,
+        tokenUsed: false
+      }, 200, origin);
+    }
+
+    if (path.startsWith("/api/models/")) {
+      const id = decodeURIComponent(
+        path.slice("/api/models/".length)
+      );
+
+      const model = await getModelDetail(env, id);
+
+      if (!model) {
+        return json({ error: "Model not found" }, 404, origin);
+      }
+
+      return json({ model }, 200, origin);
+    }
+
+    return json({ error: "Not found" }, 404, origin);
+  } catch (error) {
+    return json({
+      error: error instanceof Error
+        ? error.message
+        : "Internal server error"
+    }, 500, origin);
+  }
+}
+
+export default {
+  fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, env);
+  },
+
+  async scheduled(
+    controller: ScheduledController,
+    env: Env
+  ): Promise<void> {
+    console.log("Cron:", controller.cron);
+
+    if (controller.cron === "0 19 * * *") {
+      const result = await syncCatalog(env);
+      console.log("Daily sync:", JSON.stringify(result));
+      return;
+    }
+
+    if (controller.cron === "0 20 * * SUN") {
+      const syncResult = await syncCatalog(env);
+      console.log("Weekly pre-sync:", JSON.stringify(syncResult));
+
+      const hotResult = await calculateWeeklyHot(env);
+      console.log("Weekly hot:", JSON.stringify(hotResult));
+    }
+  }
+};
