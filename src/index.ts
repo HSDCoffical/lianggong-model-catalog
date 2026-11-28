@@ -408,7 +408,7 @@ export default {
   ): Promise<void> {
     console.log("Cron:", controller.cron);
 
-    if (controller.cron === "0 19 * * *") {
+    if (controller.cron === "58 19 * * *") {
       const result = await syncCatalog(env);
       console.log(
         "Daily sync:",
