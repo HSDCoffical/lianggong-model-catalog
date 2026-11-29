@@ -1,4 +1,4 @@
-import type { Env } from "./types";
+import type { Env } from "./types"; 
 import { syncCatalog } from "./sync";
 
 const MANUAL_COOLDOWN_MS = 10 * 60 * 1000;
