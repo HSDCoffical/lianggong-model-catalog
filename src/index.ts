@@ -100,8 +100,13 @@ async function debugModelCheck(
     "https://modelscope.cn"
   ).replace(/\/+$/, "");
 
+  const encodedId = id
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+
   const apiUrl =
-    `${baseUrl}/api/v1/models/${encodeURIComponent(id)}/repo/files?Recursive=true`;
+    `${baseUrl}/api/v1/models/${encodedId}/repo/files?Recursive=true`;
 
   try {
     console.log("开始诊断 ModelScope 模型:", id);
@@ -206,9 +211,14 @@ async function debugModelCheck(
           path.split("/").pop(),
         path,
         type: file.Type ?? file.type ?? null,
-        size: file.Size ?? file.size ?? 0,
+        size:
+          file.Size ??
+          file.size ??
+          file.SizeBytes ??
+          file.size_bytes ??
+          0,
         downloadUrl:
-          `${baseUrl}/models/${id}/resolve/master/${encodedPath}`
+          `${baseUrl}/models/${encodedId}/resolve/master/${encodedPath}`
       };
     });
 
@@ -282,7 +292,8 @@ async function getModels(
   const offset = (page - 1) * limit;
 
   const conditions: string[] = [
-    "has_gguf = 1"
+    "has_gguf = 1",
+    "is_active = 1"
   ];
 
   const values: (string | number)[] = [];
@@ -375,20 +386,25 @@ async function getModelDetail(
     FROM models
     WHERE id = ?
       AND has_gguf = 1
+      AND is_active = 1
   `).bind(id).first<any>();
 
   if (!model) {
     return null;
   }
 
+  // 线上实际字段：
+  // file_name、file_path、size_bytes
+  // 使用别名兼容原来的 API 返回格式。
   const files = await env.DB.prepare(`
     SELECT
-      filename,
-      size,
+      file_name AS filename,
+      file_path,
+      size_bytes AS size,
       download_url
     FROM model_files
     WHERE model_id = ?
-    ORDER BY filename ASC
+    ORDER BY file_path ASC
   `).bind(id).all<any>();
 
   return {
@@ -428,6 +444,7 @@ async function getWeeklyHot(env: Env) {
     INNER JOIN models m
       ON m.id = w.model_id
     WHERE w.week_start = ?
+      AND m.is_active = 1
     ORDER BY w.rank ASC
     LIMIT 10
   `).bind(weekStart).all<any>();
@@ -447,6 +464,7 @@ async function getWeeklyHot(env: Env) {
 // 计算每周热门
 async function calculateWeeklyHot(env: Env) {
   const weekStart = getMonday(new Date());
+  const now = new Date().toISOString();
 
   const rows = await env.DB.prepare(`
     SELECT
@@ -497,6 +515,8 @@ async function calculateWeeklyHot(env: Env) {
       ? "本周数据尚未满 7 天，排名为阶段性统计"
       : `本周新增下载 ${item.downloads} 次，新增点赞 ${item.likes} 次`;
 
+    // 线上 weekly_hot 使用 week_start + model_id 联合主键，
+    // created_at 是 NOT NULL 字段，没有默认值。
     await env.DB.prepare(`
       INSERT INTO weekly_hot (
         model_id,
@@ -505,9 +525,10 @@ async function calculateWeeklyHot(env: Env) {
         weekly_likes,
         score,
         rank,
-        reason
+        reason,
+        created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       item.model_id,
       weekStart,
@@ -515,7 +536,8 @@ async function calculateWeeklyHot(env: Env) {
       item.likes,
       item.score,
       i + 1,
-      reason
+      reason,
+      now
     ).run();
   }
 
@@ -796,7 +818,7 @@ async function handleRequest(
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.3.0",
+        version: "1.4.0",
         anonymousCollection: true,
         manualSync: true,
         modelDebug: true,
@@ -820,6 +842,8 @@ async function handleRequest(
         await env.DB.prepare(`
           SELECT MAX(synced_at) AS lastSyncedAt
           FROM models
+          WHERE has_gguf = 1
+            AND is_active = 1
         `).first<any>();
 
       return json({
