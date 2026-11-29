@@ -1,7 +1,7 @@
 import type { ModelFile, ModelItem } from "./types";
 
 const DEFAULT_BASE_URL = "https://modelscope.cn";
-const USER_AGENT = "LianggongModelCatalog/1.2.1";
+const USER_AGENT = "LianggongModelCatalog/1.3.0";
 
 export interface ModelPage {
   models: ModelItem[];
@@ -20,60 +20,15 @@ function number(value: unknown): number {
   return Number.isFinite(result) ? result : 0;
 }
 
-function array(value: unknown): any[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function getFirstArray(candidates: unknown[]): any[] | null {
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate)) {
-      return candidate;
-    }
+function firstArray(values: unknown[]): any[] | null {
+  for (const value of values) {
+    if (Array.isArray(value)) return value;
   }
-
   return null;
 }
 
-function getModelId(item: any): string {
-  const direct = text(
-    item?.id ||
-    item?.Id ||
-    item?.Path ||
-    item?.path ||
-    item?.model_id ||
-    item?.modelId ||
-    item?.model_path
-  ).trim();
-
-  if (direct.includes("/")) {
-    return direct.replace(/^\/+|\/+$/g, "");
-  }
-
-  const owner = text(
-    item?.owner ||
-    item?.Owner ||
-    item?.namespace ||
-    item?.Namespace ||
-    item?.author ||
-    item?.Author
-  ).trim();
-
-  const repo = text(
-    item?.repo_name ||
-    item?.repoName ||
-    item?.RepoName ||
-    item?.name ||
-    item?.Name ||
-    item?.model_name ||
-    item?.modelName ||
-    item?.repo
-  ).trim();
-
-  return owner && repo ? `${owner}/${repo}` : "";
-}
-
 function normalizeModel(item: any): ModelItem | null {
-  const id = getModelId(item);
+  const id = text(item?.id).trim();
 
   if (!id || !id.includes("/")) {
     return null;
@@ -87,73 +42,40 @@ function normalizeModel(item: any): ModelItem | null {
     return null;
   }
 
-  const tags = array(
-    item?.tags ||
-    item?.Tags
-  )
-    .map((tag: any) =>
-      typeof tag === "string"
-        ? tag
-        : text(tag?.name || tag?.Name || tag?.label)
-    )
-    .filter(Boolean);
+  const tags = Array.isArray(item?.tags)
+    ? item.tags
+        .map((tag: any) =>
+          typeof tag === "string"
+            ? tag
+            : text(tag?.name || tag?.label)
+        )
+        .filter(Boolean)
+    : [];
 
   return {
     id,
 
-    name: text(
-      item?.display_name ||
-      item?.displayName ||
-      item?.DisplayName ||
-      item?.name ||
-      item?.Name ||
-      item?.model_name ||
-      item?.modelName ||
-      repo
-    ) || repo,
+    name: text(item?.display_name) || repo,
 
     owner,
     repo,
 
-    description: text(
-      item?.description ||
-      item?.Description ||
-      item?.summary
-    ),
+    description: text(item?.description),
 
-    downloads: number(
-      item?.downloads ??
-      item?.Downloads ??
-      item?.download_count ??
-      item?.downloadCount
-    ),
+    downloads: number(item?.downloads),
 
-    likes: number(
-      item?.likes ??
-      item?.Likes ??
-      item?.like_count ??
-      item?.likeCount
-    ),
+    likes: number(item?.likes),
 
-    license: text(
-      item?.license ||
-      item?.License ||
-      item?.license_name ||
-      item?.licenseName
-    ),
+    license: text(item?.license),
 
     tags,
 
-    model_url: `https://www.modelscope.cn/models/${id}`,
+    model_url:
+      `https://modelscope.cn/models/${id}`,
 
     has_gguf: false,
 
-    updated_at: text(
-      item?.last_modified ??
-      item?.lastModified ??
-      item?.updated_at ??
-      item?.UpdatedAt
-    ),
+    updated_at: text(item?.last_modified),
 
     files: []
   };
@@ -163,18 +85,16 @@ function getTotalCount(json: any): number | null {
   const candidates = [
     json?.data?.total_count,
     json?.data?.totalCount,
-    json?.Data?.TotalCount,
-    json?.Data?.total_count,
+    json?.data?.total,
+    json?.data?.pagination?.total,
+    json?.pagination?.total,
     json?.total_count,
-    json?.totalCount
+    json?.totalCount,
+    json?.total
   ];
 
   for (const value of candidates) {
-    if (
-      value === null ||
-      value === undefined ||
-      value === ""
-    ) {
+    if (value === null || value === undefined) {
       continue;
     }
 
@@ -202,27 +122,16 @@ async function requestJson(url: string): Promise<any> {
   try {
     const response = await fetch(url, {
       method: "GET",
-
       headers: {
         Accept: "application/json",
         "User-Agent": USER_AGENT
       },
-
       signal: controller.signal
     });
 
-    if (
-      response.status === 401 ||
-      response.status === 403
-    ) {
-      throw new Error(
-        `ModelScope 拒绝匿名访问，HTTP ${response.status}`
-      );
-    }
-
     if (!response.ok) {
       throw new Error(
-        `ModelScope 请求失败，HTTP ${response.status}：${url}`
+        `ModelScope HTTP ${response.status}: ${url}`
       );
     }
 
@@ -258,7 +167,7 @@ async function requestJson(url: string): Promise<any> {
 }
 
 /**
- * 获取魔搭公开模型目录的一页。
+ * 获取 ModelScope 公开模型目录
  */
 export async function searchPublicModels(
   baseUrl: string,
@@ -268,11 +177,6 @@ export async function searchPublicModels(
     baseUrl || DEFAULT_BASE_URL
   ).replace(/\/+$/, "");
 
-  const safePage = Math.max(
-    1,
-    Math.floor(page)
-  );
-
   const url = new URL(
     `${base}/openapi/v1/models`
   );
@@ -280,30 +184,25 @@ export async function searchPublicModels(
   url.searchParams.set("page_size", "50");
   url.searchParams.set(
     "page_number",
-    String(safePage)
+    String(Math.max(1, Math.floor(page)))
   );
   url.searchParams.set("sort", "downloads");
 
-  const json = await requestJson(
-    url.toString()
-  );
+  const json = await requestJson(url.toString());
 
-  const rawModels = getFirstArray([
+  // 真实接口结构：data.models
+  const rawModels = firstArray([
     json?.data?.models,
     json?.data?.Models,
     json?.Data?.Models,
     json?.data?.items,
-    json?.Data?.items,
-    json?.models,
-    json?.Models,
-    json?.data,
-    json?.Data
+    json?.models
   ]);
 
   if (!rawModels) {
     throw new Error(
-      "无法识别魔搭模型列表响应结构：" +
-      JSON.stringify(json).slice(0, 1200)
+      "无法识别 ModelScope 模型列表结构：" +
+      JSON.stringify(json).slice(0, 1000)
     );
   }
 
@@ -322,8 +221,11 @@ export async function searchPublicModels(
 }
 
 /**
- * 获取模型仓库文件。
- * 只保留 Type=blob 且以 .gguf 结尾的文件。
+ * 获取模型仓库文件
+ *
+ * 只收录：
+ * Type === blob
+ * 文件名以 .gguf 结尾
  */
 export async function getPublicModelFiles(
   baseUrl: string,
@@ -342,30 +244,23 @@ export async function getPublicModelFiles(
     `${base}/api/v1/models/${encodedId}/repo/files`
   );
 
-  url.searchParams.set(
-    "Recursive",
-    "true"
-  );
+  url.searchParams.set("Recursive", "true");
 
-  const json = await requestJson(
-    url.toString()
-  );
+  const json = await requestJson(url.toString());
 
-  const rawFiles = getFirstArray([
+  const rawFiles = firstArray([
     json?.Data?.Files,
     json?.data?.Files,
     json?.data?.files,
     json?.data?.files?.Files,
     json?.Files,
-    json?.files,
-    json?.Data,
-    json?.data
+    json?.files
   ]);
 
   if (!rawFiles) {
     throw new Error(
       `无法识别仓库文件列表：${model.id}；响应：` +
-      JSON.stringify(json).slice(0, 1200)
+      JSON.stringify(json).slice(0, 1000)
     );
   }
 
@@ -373,10 +268,7 @@ export async function getPublicModelFiles(
 
   for (const file of rawFiles) {
     const type = text(
-      file?.Type ||
-      file?.type ||
-      file?.EntryType ||
-      file?.entry_type
+      file?.Type || file?.type
     ).toLowerCase();
 
     const filename = text(
@@ -385,7 +277,7 @@ export async function getPublicModelFiles(
       file?.Name ||
       file?.name ||
       file?.rfilename
-    );
+    ).trim();
 
     if (type !== "blob") {
       continue;
@@ -418,5 +310,12 @@ export async function getPublicModelFiles(
     });
   }
 
-  return files;
+  // 防止重复文件记录
+  const unique = new Map<string, ModelFile>();
+
+  for (const file of files) {
+    unique.set(file.filename, file);
+  }
+
+  return Array.from(unique.values());
 }
