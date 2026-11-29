@@ -1,184 +1,282 @@
 import type { ModelFile, ModelItem } from "./types";
 
-const USER_AGENT = "LianggongModelCatalog/1.0 (public metadata crawler)";
+const DEFAULT_BASE_URL = "https://modelscope.cn";
+const USER_AGENT = "LianggongModelCatalog/1.0";
 
-function toNumber(value: unknown): number {
-  const n = Number(value ?? 0);
-  return Number.isFinite(n) ? n : 0;
+function text(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return String(value);
+  return "";
 }
 
-function toText(value: unknown): string {
-  return typeof value === "string" ? value : "";
+function number(value: unknown): number {
+  const result = Number(value ?? 0);
+  return Number.isFinite(result) ? result : 0;
 }
 
-function toArray(value: unknown): unknown[] {
+function array(value: unknown): any[] {
   return Array.isArray(value) ? value : [];
 }
 
 function getModelId(item: any): string {
-  return toText(item?.id || item?.model_id || item?.Path);
+  const direct = text(
+    item?.Path ||
+    item?.path ||
+    item?.id ||
+    item?.model_id ||
+    item?.modelId ||
+    item?.model_path
+  );
+
+  if (direct.includes("/")) return direct;
+
+  const owner = text(
+    item?.owner ||
+    item?.Owner ||
+    item?.namespace ||
+    item?.Namespace ||
+    item?.author ||
+    item?.Author
+  );
+
+  const repo = text(
+    item?.name ||
+    item?.Name ||
+    item?.model_name ||
+    item?.modelName ||
+    item?.repo
+  );
+
+  return owner && repo ? `${owner}/${repo}` : "";
 }
 
 function normalizeModel(item: any): ModelItem | null {
   const id = getModelId(item);
 
-  if (!id || !id.includes("/")) {
-    return null;
-  }
+  if (!id || !id.includes("/")) return null;
 
-  const [owner, ...repoParts] = id.split("/");
-  const repo = repoParts.join("/");
+  const parts = id.split("/");
+  const owner = parts.shift() || "";
+  const repo = parts.join("/");
 
-  if (!owner || !repo) {
-    return null;
-  }
+  if (!owner || !repo) return null;
 
-  const tags = toArray(item.tags)
-    .map((tag) => {
-      if (typeof tag === "string") return tag;
-      return toText((tag as any)?.name);
-    })
+  const tags = array(item?.tags || item?.Tags)
+    .map((tag: any) =>
+      typeof tag === "string"
+        ? tag
+        : text(tag?.name || tag?.Name)
+    )
     .filter(Boolean);
 
   return {
     id,
-    name: toText(item.name || item.model_name || repo),
+    name: text(
+      item?.name ||
+      item?.Name ||
+      item?.model_name ||
+      item?.modelName ||
+      repo
+    ),
     owner,
     repo,
-    description: toText(item.description || item.readme || ""),
-    downloads: toNumber(item.downloads ?? item.download_count),
-    likes: toNumber(item.likes ?? item.like_count),
-    license: toText(item.license),
+    description: text(
+      item?.description ||
+      item?.Description ||
+      item?.summary
+    ),
+    downloads: number(
+      item?.downloads ??
+      item?.Downloads ??
+      item?.download_count
+    ),
+    likes: number(
+      item?.likes ??
+      item?.Likes ??
+      item?.like_count
+    ),
+    license: text(item?.license || item?.License),
     tags,
     model_url: `https://www.modelscope.cn/models/${id}`,
     has_gguf: false,
-    updated_at: toText(item.updated_at || item.last_modified || ""),
+    updated_at: text(
+      item?.updated_at ||
+      item?.UpdatedAt ||
+      item?.last_modified
+    ),
     files: []
   };
 }
 
-async function publicFetch(
-  url: string,
-  timeoutMs = 15000
-): Promise<Response> {
+async function requestJson(url: string): Promise<any> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = setTimeout(() => controller.abort(), 20000);
 
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       method: "GET",
       headers: {
-        "Accept": "application/json",
+        Accept: "application/json",
         "User-Agent": USER_AGENT
       },
       signal: controller.signal
     });
+
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(
+        `ModelScope 拒绝匿名访问，HTTP ${response.status}`
+      );
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `ModelScope 请求失败，HTTP ${response.status}：${url}`
+      );
+    }
+
+    const json: any = await response.json();
+
+    if (json?.success === false || json?.Success === false) {
+      throw new Error(
+        text(json?.message || json?.Message) ||
+        "ModelScope 返回失败状态"
+      );
+    }
+
+    return json;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timeout);
   }
 }
 
+/**
+ * 获取魔搭公开模型目录。
+ * 不使用 search=GGUF，避免漏掉名称中不带 GGUF 的模型。
+ */
 export async function searchPublicModels(
   baseUrl: string,
   page: number
 ): Promise<ModelItem[]> {
-  const url = new URL("/openapi/v1/models", baseUrl);
+  const base = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
 
-  url.searchParams.set("search", "GGUF");
-  url.searchParams.set("sort", "downloads");
+  const url = new URL(`${base}/openapi/v1/models`);
+
   url.searchParams.set("page_size", "50");
   url.searchParams.set("page_number", String(page));
+  url.searchParams.set("sort", "downloads");
 
-  // 匿名访客请求：不添加 Authorization，不携带用户 Cookie。
-  const response = await publicFetch(url.toString());
+  const json = await requestJson(url.toString());
 
-  if (response.status === 401 || response.status === 403) {
+  const candidates = [
+    json?.data?.models,
+    json?.data?.Models,
+    json?.Data?.Models,
+    json?.data?.items,
+    json?.Data?.items,
+    json?.models,
+    json?.Models,
+    json?.data,
+    json?.Data
+  ];
+
+  const rawModels = candidates.find(Array.isArray);
+
+  if (!rawModels) {
     throw new Error(
-      `ModelScope 匿名搜索接口拒绝访问：HTTP ${response.status}。未使用账号 Token。`
+      "无法识别魔搭模型列表响应结构：" +
+      JSON.stringify(json).slice(0, 1000)
     );
   }
-
-  if (!response.ok) {
-    throw new Error(`ModelScope 搜索失败：HTTP ${response.status}`);
-  }
-
-  const json: any = await response.json();
-
-  if (json?.success === false) {
-    throw new Error(
-      toText(json.message) || "ModelScope 返回了失败状态"
-    );
-  }
-
-  const rawModels = toArray(json?.data?.models);
 
   return rawModels
     .map(normalizeModel)
-    .filter((item): item is ModelItem => item !== null);
+    .filter((item: ModelItem | null): item is ModelItem =>
+      item !== null
+    );
 }
 
 /**
- * 尝试读取公开仓库的文件列表。
- *
- * 说明：
- * 该路径属于公开仓库文件浏览接口的尝试性适配。
- * 魔搭接口返回结构或权限策略变化时，会抛出错误并由同步层记录。
- * 不会在失败时使用用户身份补发请求。
+ * 获取模型仓库文件。
+ * 只保留 Type=blob 且文件名以 .gguf 结尾的文件。
  */
 export async function getPublicModelFiles(
   baseUrl: string,
   model: ModelItem
 ): Promise<ModelFile[]> {
+  const base = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+
+  const encodedId = model.id
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+
   const url = new URL(
-    `/api/v1/models/${encodeURIComponent(model.owner)}/${encodeURIComponent(model.repo)}/repo/files`,
-    baseUrl
+    `${base}/api/v1/models/${encodedId}/repo/files`
   );
 
-  url.searchParams.set("Revision", "master");
   url.searchParams.set("Recursive", "true");
 
-  const response = await publicFetch(url.toString());
-
-  if (response.status === 401 || response.status === 403) {
-    throw new Error(`文件列表匿名访问被拒绝：HTTP ${response.status}`);
-  }
-
-  if (!response.ok) {
-    throw new Error(`读取文件列表失败：HTTP ${response.status}`);
-  }
-
-  const json: any = await response.json();
+  const json = await requestJson(url.toString());
 
   const candidates = [
-    json?.Data,
+    json?.Data?.Files,
     json?.data?.Files,
     json?.data?.files,
     json?.data?.files?.Files,
+    json?.Files,
     json?.files,
-    json?.Files
+    json?.Data,
+    json?.data
   ];
 
-  const rawFiles = candidates.find(Array.isArray) || [];
+  const rawFiles = candidates.find(Array.isArray);
 
-  return rawFiles
-    .map((file: any) => {
-      const filename = toText(
-        file?.Name ||
-        file?.name ||
-        file?.Path ||
-        file?.path ||
-        file?.rfilename
-      );
+  if (!rawFiles) {
+    throw new Error(
+      `无法识别仓库文件列表：${model.id}；响应：` +
+      JSON.stringify(json).slice(0, 1000)
+    );
+  }
 
-      if (!filename.toLowerCase().endsWith(".gguf")) {
-        return null;
-      }
+  const files: ModelFile[] = [];
 
-      return {
-        filename,
-        size: toNumber(file?.Size ?? file?.size),
-        download_url: `https://www.modelscope.cn/models/${model.id}/resolve/master/${filename}`
-      };
-    })
-    .filter((file: ModelFile | null): file is ModelFile => file !== null);
+  for (const file of rawFiles) {
+    const type = text(
+      file?.Type ||
+      file?.type ||
+      file?.EntryType ||
+      file?.entry_type
+    ).toLowerCase();
+
+    const filename = text(
+      file?.Path ||
+      file?.path ||
+      file?.Name ||
+      file?.name ||
+      file?.rfilename
+    );
+
+    if (type !== "blob") continue;
+    if (!filename.toLowerCase().endsWith(".gguf")) continue;
+
+    const encodedPath = filename
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/");
+
+    files.push({
+      filename,
+      size: number(
+        file?.Size ??
+        file?.size ??
+        file?.SizeBytes ??
+        file?.size_bytes
+      ),
+      download_url:
+        `https://modelscope.cn/models/${encodedId}` +
+        `/resolve/master/${encodedPath}`
+    });
+  }
+
+  return files;
 }
