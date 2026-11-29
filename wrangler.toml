@@ -14,6 +14,7 @@ MODELSCOPE_BASE_URL = "https://modelscope.cn"
 
 [triggers]
 crons = [
-  "58 19 * * *",
+  "*/10 * * * *",
   "0 20 * * SUN"
+]
 ]
