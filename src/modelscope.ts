@@ -1,7 +1,7 @@
 import type { ModelFile, ModelItem } from "./types";
 
 const DEFAULT_BASE_URL = "https://modelscope.cn";
-const USER_AGENT = "LianggongModelCatalog/1.3.0";
+const USER_AGENT = "LianggongModelCatalog-Debug/1.0";
 
 export interface ModelPage {
   models: ModelItem[];
