@@ -1,6 +1,9 @@
 import type { Env } from "./types";
 import { syncCatalog } from "./sync";
 
+const MANUAL_COOLDOWN_MS = 10 * 60 * 1000;
+const SYNC_LOCK_MS = 30 * 60 * 1000;
+
 function json(
   data: unknown,
   status = 200,
@@ -11,7 +14,7 @@ function json(
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": origin,
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
       "Cache-Control": "no-store"
     }
@@ -38,7 +41,7 @@ function getMonday(date: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
-// 兼容当前 D1 sync_logs 实际结构
+// 获取最近一次同步记录
 async function getLastSync(env: Env) {
   return env.DB.prepare(`
     SELECT
@@ -55,6 +58,7 @@ async function getLastSync(env: Env) {
   `).first();
 }
 
+// 获取模型列表
 async function getModels(env: Env, url: URL) {
   const keyword = (url.searchParams.get("q") || "").trim();
   const sort = url.searchParams.get("sort") || "downloads";
@@ -143,6 +147,7 @@ async function getModels(env: Env, url: URL) {
   };
 }
 
+// 获取模型详情
 async function getModelDetail(env: Env, id: string) {
   const model = await env.DB.prepare(`
     SELECT *
@@ -173,6 +178,7 @@ async function getModelDetail(env: Env, id: string) {
   };
 }
 
+// 获取每周热门
 async function getWeeklyHot(env: Env) {
   const weekStart = getMonday(new Date());
 
@@ -211,6 +217,7 @@ async function getWeeklyHot(env: Env) {
   };
 }
 
+// 计算每周热门
 async function calculateWeeklyHot(env: Env) {
   const weekStart = getMonday(new Date());
 
@@ -291,6 +298,161 @@ async function calculateWeeklyHot(env: Env) {
   };
 }
 
+// 尝试取得同步锁
+async function acquireSyncLock(
+  env: Env,
+  source: string,
+  applyCooldown: boolean
+): Promise<{
+  acquired: boolean;
+  status?: string;
+  retryAfter?: number;
+}> {
+  const now = Date.now();
+
+  const lockUntil = now + SYNC_LOCK_MS;
+  const nextAllowedAt = applyCooldown
+    ? now + MANUAL_COOLDOWN_MS
+    : now;
+
+  const result = await env.DB.prepare(`
+    UPDATE sync_control
+    SET
+      locked_until = ?,
+      next_allowed_at = CASE
+        WHEN ? = 1 THEN ?
+        ELSE next_allowed_at
+      END,
+      last_triggered_at = ?,
+      trigger_source = ?
+    WHERE
+      id = 1
+      AND locked_until <= ?
+      AND (
+        ? = 0
+        OR next_allowed_at <= ?
+      )
+  `).bind(
+    lockUntil,
+    applyCooldown ? 1 : 0,
+    nextAllowedAt,
+    now,
+    source,
+    now,
+    applyCooldown ? 1 : 0,
+    now
+  ).run();
+
+  if (Number(result.meta.changes || 0) > 0) {
+    return { acquired: true };
+  }
+
+  const control = await env.DB.prepare(`
+    SELECT locked_until, next_allowed_at
+    FROM sync_control
+    WHERE id = 1
+  `).first<any>();
+
+  const lockedUntil = Number(control?.locked_until || 0);
+  const nextAllowed = Number(control?.next_allowed_at || 0);
+
+  const locked = lockedUntil > now;
+
+  return {
+    acquired: false,
+    status: locked ? "running" : "cooldown",
+    retryAfter: Math.max(
+      0,
+      Math.ceil(
+        (
+          locked
+            ? lockedUntil
+            : nextAllowed
+        ) / 1000
+      ) - Math.floor(now / 1000)
+    )
+  };
+}
+
+// 释放自己持有的同步锁
+async function releaseSyncLock(
+  env: Env,
+  source: string
+): Promise<void> {
+  await env.DB.prepare(`
+    UPDATE sync_control
+    SET locked_until = 0
+    WHERE id = 1
+      AND trigger_source = ?
+  `).bind(source).run();
+}
+
+// 匿名手动同步
+async function handleManualSync(
+  env: Env,
+  origin: string
+): Promise<Response> {
+  const triggerSource = `manual:${crypto.randomUUID()}`;
+
+  const lock = await acquireSyncLock(
+    env,
+    triggerSource,
+    true
+  );
+
+  if (!lock.acquired) {
+    return json({
+      success: false,
+      status: lock.status,
+      message: lock.status === "running"
+        ? "已有同步任务正在执行，请稍后再试。"
+        : "同步请求过于频繁，请稍后再试。",
+      retryAfter: lock.retryAfter
+    }, 409, origin);
+  }
+
+  try {
+    console.log("收到匿名手动同步请求:", triggerSource);
+
+    const result = await syncCatalog(env);
+
+    const status = result.failed === 0
+      ? "success"
+      : result.saved > 0
+        ? "partial"
+        : "failed";
+
+    return json({
+      success: result.failed === 0,
+      status,
+      trigger: "anonymous",
+      scanned: result.scanned,
+      saved: result.saved,
+      failed: result.failed,
+      message: result.message
+    }, 200, origin);
+
+  } catch (error) {
+    console.error("手动同步异常:", error);
+
+    return json({
+      success: false,
+      status: "failed",
+      message: error instanceof Error
+        ? error.message
+        : "同步任务发生未知错误"
+    }, 500, origin);
+
+  } finally {
+    try {
+      await releaseSyncLock(env, triggerSource);
+    } catch (error) {
+      console.error("释放同步锁失败:", error);
+    }
+  }
+}
+
+// 处理 HTTP 请求
 async function handleRequest(
   request: Request,
   env: Env
@@ -304,30 +466,41 @@ async function handleRequest(
       status: 204,
       headers: {
         "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Methods": "GET, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type"
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Cache-Control": "no-store"
       }
     });
   }
 
-  if (request.method !== "GET") {
-    return json(
-      { error: "Method not allowed" },
-      405,
-      origin
-    );
-  }
-
   try {
+    // 手动同步接口必须放在 GET 方法判断之前
+    if (
+      request.method === "POST" &&
+      path === "/api/models/sync"
+    ) {
+      return await handleManualSync(env, origin);
+    }
+
+    if (request.method !== "GET") {
+      return json(
+        { error: "Method not allowed" },
+        405,
+        origin
+      );
+    }
+
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.0.1",
+        version: "1.0.2",
         anonymousCollection: true,
+        manualSync: true,
         routes: [
           "/api/models",
           "/api/models/weekly-hot",
           "/api/models/sync-status",
+          "/api/models/sync (POST)",
           "/api/models/:id"
         ]
       }, 200, origin);
@@ -356,10 +529,24 @@ async function handleRequest(
     }
 
     if (path === "/api/models/sync-status") {
+      const control = await env.DB.prepare(`
+        SELECT
+          locked_until,
+          next_allowed_at,
+          last_triggered_at,
+          trigger_source
+        FROM sync_control
+        WHERE id = 1
+      `).first<any>();
+
       return json({
         lastSync: await getLastSync(env),
         anonymous: true,
-        tokenUsed: false
+        tokenUsed: false,
+        syncRunning: Number(control?.locked_until || 0) > Date.now(),
+        lockedUntil: control?.locked_until || null,
+        nextAllowedAt: control?.next_allowed_at || null,
+        lastTriggeredAt: control?.last_triggered_at || null
       }, 200, origin);
     }
 
@@ -381,7 +568,11 @@ async function handleRequest(
       return json({ model }, 200, origin);
     }
 
-    return json({ error: "Not found" }, 404, origin);
+    return json(
+      { error: "Not found" },
+      404,
+      origin
+    );
 
   } catch (error) {
     console.error("API error:", error);
@@ -394,6 +585,7 @@ async function handleRequest(
   }
 }
 
+// Cloudflare Worker 入口
 export default {
   fetch(
     request: Request,
@@ -408,29 +600,54 @@ export default {
   ): Promise<void> {
     console.log("Cron:", controller.cron);
 
-    if (controller.cron === "58 19 * * *") {
-      const result = await syncCatalog(env);
+    const isDaily = controller.cron === "58 19 * * *";
+    const isWeekly = controller.cron === "0 20 * * SUN";
+
+    if (!isDaily && !isWeekly) {
+      return;
+    }
+
+    const triggerSource = `cron:${controller.cron}:${crypto.randomUUID()}`;
+
+    // 定时任务也使用同一把锁，避免与手动同步重叠
+    const lock = await acquireSyncLock(
+      env,
+      triggerSource,
+      false
+    );
+
+    if (!lock.acquired) {
       console.log(
-        "Daily sync:",
-        JSON.stringify(result)
+        "定时同步跳过，已有任务执行中:",
+        lock.status
       );
       return;
     }
 
-    if (controller.cron === "0 20 * * SUN") {
+    try {
       const syncResult = await syncCatalog(env);
 
       console.log(
-        "Weekly pre-sync:",
+        "定时同步结果:",
         JSON.stringify(syncResult)
       );
 
-      const hotResult = await calculateWeeklyHot(env);
+      if (isWeekly) {
+        const hotResult = await calculateWeeklyHot(env);
 
-      console.log(
-        "Weekly hot:",
-        JSON.stringify(hotResult)
-      );
+        console.log(
+          "每周热门计算结果:",
+          JSON.stringify(hotResult)
+        );
+      }
+    } catch (error) {
+      console.error("定时任务执行失败:", error);
+    } finally {
+      try {
+        await releaseSyncLock(env, triggerSource);
+      } catch (error) {
+        console.error("定时任务释放锁失败:", error);
+      }
     }
   }
 };
