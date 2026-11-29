@@ -56,9 +56,10 @@ async function getLastSync(env: Env) {
       message,
       scanned,
       imported AS saved,
+      failed,
       started_at AS created_at,
       finished_at
-    FROM sync_logs
+    FROM sync_logs_v2
     ORDER BY id DESC
     LIMIT 1
   `).first();
