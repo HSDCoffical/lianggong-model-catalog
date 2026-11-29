@@ -1,15 +1,19 @@
-import type { Env, ModelItem, SyncResult } from "./types";
+import type {
+  Env,
+  ModelItem,
+  SyncResult
+} from "./types";
 
 import {
   searchPublicModels,
   getPublicModelFiles
 } from "./modelscope";
 
-// 魔搭每页获取 50 个模型
 const PAGE_SIZE = 50;
-
-// 每次最多检查 5 个模型，降低 Worker 子请求超限风险
 const MAX_MODELS_PER_RUN = 5;
+
+const MAX_API_RESULTS = 3000;
+const MAX_API_PAGES = MAX_API_RESULTS / PAGE_SIZE;
 
 interface SyncProgress {
   page_number: number;
@@ -18,12 +22,20 @@ interface SyncProgress {
   cycle_started_at: string | null;
 }
 
+interface PageAdvance {
+  page: number;
+  offset: number;
+  completed: boolean;
+  limitReached: boolean;
+}
+
 function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-// 初始化并读取扫描进度
-async function getProgress(env: Env): Promise<SyncProgress> {
+async function getProgress(
+  env: Env
+): Promise<SyncProgress> {
   await env.DB.prepare(`
     INSERT OR IGNORE INTO sync_progress (
       id,
@@ -51,7 +63,6 @@ async function getProgress(env: Env): Promise<SyncProgress> {
   return result;
 }
 
-// 保存扫描进度
 async function updateProgress(
   env: Env,
   page: number,
@@ -76,7 +87,68 @@ async function updateProgress(
   ).run();
 }
 
-// 保存模型信息
+function advancePage(
+  page: number,
+  totalCount: number | null,
+  returnedCount: number
+): PageAdvance {
+  if (totalCount !== null) {
+    const totalPages = Math.ceil(
+      totalCount / PAGE_SIZE
+    );
+
+    const reachablePages = Math.min(
+      totalPages,
+      MAX_API_PAGES
+    );
+
+    if (
+      totalPages === 0 ||
+      page >= reachablePages
+    ) {
+      return {
+        page,
+        offset: 0,
+        completed: true,
+        limitReached:
+          totalPages > MAX_API_PAGES
+      };
+    }
+
+    return {
+      page: page + 1,
+      offset: 0,
+      completed: false,
+      limitReached: false
+    };
+  }
+
+  if (returnedCount < PAGE_SIZE) {
+    return {
+      page,
+      offset: 0,
+      completed: true,
+      limitReached: false
+    };
+  }
+
+  if (page >= MAX_API_PAGES) {
+    return {
+      page,
+      offset: 0,
+      completed: true,
+      limitReached: true
+    };
+  }
+
+  return {
+    page: page + 1,
+    offset: 0,
+    completed: false,
+    limitReached: false
+  };
+}
+
 async function saveModel(
   env: Env,
   model: ModelItem
@@ -155,7 +227,6 @@ async function saveModel(
   ]);
 }
 
-// 保存 GGUF 文件
 async function saveFiles(
   env: Env,
   modelId: string,
@@ -190,7 +261,6 @@ async function saveFiles(
   await env.DB.batch(statements);
 }
 
-// 写入同步日志
 async function saveSyncLog(
   env: Env,
   startedAt: string,
@@ -219,17 +289,16 @@ async function saveSyncLog(
   ).run();
 }
 
-// 检查单个模型
 async function processModel(
   env: Env,
   model: ModelItem
 ): Promise<boolean> {
   const files = await getPublicModelFiles(
-    env.MODELSCOPE_BASE_URL || "https://modelscope.cn",
+    env.MODELSCOPE_BASE_URL ||
+      "https://modelscope.cn",
     model
   );
 
-  // 只收录真正包含 GGUF 文件的模型
   if (files.length === 0) {
     return false;
   }
@@ -243,26 +312,32 @@ async function processModel(
   return true;
 }
 
-// 分批、可续扫的同步入口
 export async function syncCatalog(
   env: Env
 ): Promise<SyncResult> {
   let scanned = 0;
   let saved = 0;
   let failed = 0;
+  let limitReached = false;
 
   const startedAt = new Date().toISOString();
+
   const baseUrl =
-    env.MODELSCOPE_BASE_URL || "https://modelscope.cn";
+    env.MODELSCOPE_BASE_URL ||
+    "https://modelscope.cn";
 
   try {
     const progress = await getProgress(env);
 
-    let page = Number(progress.page_number) || 1;
-    let offset = Number(progress.model_offset) || 0;
-    let completed = Number(progress.completed) === 1;
+    let page =
+      Number(progress.page_number) || 1;
 
-    // 上一轮已经结束，本次开启新一轮
+    let offset =
+      Number(progress.model_offset) || 0;
+
+    let completed =
+      Number(progress.completed) === 1;
+
     let cycleStartedAt =
       progress.cycle_started_at || startedAt;
 
@@ -283,25 +358,54 @@ export async function syncCatalog(
 
     let processed = 0;
 
+    let cachedPage = 0;
+    let cachedModels: ModelItem[] = [];
+    let cachedTotalCount: number | null = null;
+    let cachedReturnedCount = 0;
+
     while (
       processed < MAX_MODELS_PER_RUN &&
       !completed
     ) {
-      console.log(
-        `获取魔搭目录：第 ${page} 页，位置 ${offset}`
-      );
+      if (page > MAX_API_PAGES) {
+        completed = true;
+        limitReached = true;
 
-      const models = await searchPublicModels(
-        baseUrl,
-        page
-      );
+        await updateProgress(
+          env,
+          page,
+          offset,
+          true,
+          cycleStartedAt
+        );
 
-      console.log(
-        `第 ${page} 页获取到 ${models.length} 个模型`
-      );
+        break;
+      }
 
-      // 当前页没有模型，说明目录已经遍历结束
-      if (models.length === 0) {
+      // 每页只请求一次，避免重复消耗子请求
+      if (cachedPage !== page) {
+        console.log(
+          `获取魔搭目录：第 ${page} 页`
+        );
+
+        const result = await searchPublicModels(
+          baseUrl,
+          page
+        );
+
+        cachedPage = page;
+        cachedModels = result.models;
+        cachedTotalCount = result.totalCount;
+        cachedReturnedCount = result.returnedCount;
+
+        console.log(
+          `第 ${page} 页：原始返回 ${cachedReturnedCount} 个，` +
+          `有效模型 ${cachedModels.length} 个，` +
+          `模型总数 ${cachedTotalCount ?? "未知"}`
+        );
+      }
+
+      if (cachedReturnedCount === 0) {
         completed = true;
 
         await updateProgress(
@@ -315,14 +419,19 @@ export async function syncCatalog(
         break;
       }
 
-      // 当前页已经检查完毕
-      if (offset >= models.length) {
-        if (models.length < PAGE_SIZE) {
-          completed = true;
-        } else {
-          page++;
-          offset = 0;
-        }
+      if (offset >= cachedModels.length) {
+        const next = advancePage(
+          page,
+          cachedTotalCount,
+          cachedReturnedCount
+        );
+
+        page = next.page;
+        offset = next.offset;
+        completed = next.completed;
+
+        limitReached =
+          limitReached || next.limitReached;
 
         await updateProgress(
           env,
@@ -335,14 +444,18 @@ export async function syncCatalog(
         continue;
       }
 
-      const model = models[offset];
+      const model = cachedModels[offset];
 
       try {
-        const result = await processModel(env, model);
+        const result = await processModel(
+          env,
+          model
+        );
 
         if (result) {
           saved++;
         }
+
       } catch (error) {
         failed++;
 
@@ -358,19 +471,23 @@ export async function syncCatalog(
       scanned++;
       processed++;
 
-      // 当前模型处理完毕，推进游标
       offset++;
 
-      if (offset >= models.length) {
-        if (models.length < PAGE_SIZE) {
-          completed = true;
-        } else {
-          page++;
-          offset = 0;
-        }
+      if (offset >= cachedModels.length) {
+        const next = advancePage(
+          page,
+          cachedTotalCount,
+          cachedReturnedCount
+        );
+
+        page = next.page;
+        offset = next.offset;
+        completed = next.completed;
+
+        limitReached =
+          limitReached || next.limitReached;
       }
 
-      // 每处理完一个模型就保存一次进度
       await updateProgress(
         env,
         page,
@@ -387,14 +504,24 @@ export async function syncCatalog(
           ? "partial"
           : "failed";
 
+    let endingMessage: string;
+
+    if (limitReached) {
+      endingMessage =
+        `已达到 ModelScope OpenAPI 的分页边界，` +
+        `本轮最多检查前 ${MAX_API_RESULTS} 条模型记录。`;
+    } else if (completed) {
+      endingMessage =
+        "本轮公开模型目录已遍历完成。";
+    } else {
+      endingMessage =
+        `下次将从第 ${page} 页继续扫描。`;
+    }
+
     const message =
       `本次扫描 ${scanned} 个模型，` +
       `收录 ${saved} 个，失败 ${failed} 个。` +
-      (
-        completed
-          ? "本轮公开模型目录已遍历完成。"
-          : `下次将从第 ${page} 页继续扫描。`
-      );
+      endingMessage;
 
     await saveSyncLog(
       env,
@@ -420,7 +547,10 @@ export async function syncCatalog(
         ? error.message
         : String(error);
 
-    console.error("同步任务失败:", message);
+    console.error(
+      "同步任务失败:",
+      message
+    );
 
     try {
       await saveSyncLog(
