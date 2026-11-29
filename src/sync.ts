@@ -29,6 +29,13 @@ interface PageAdvance {
   limitReached: boolean;
 }
 
+interface VerifiedProgress {
+  page_number: number;
+  model_offset: number;
+  completed: number;
+  updated_at: string;
+}
+
 function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -40,20 +47,33 @@ function errorMessage(error: unknown): string {
 async function getProgress(env: Env): Promise<SyncProgress> {
   await env.DB.prepare(`
     INSERT OR IGNORE INTO sync_progress (
-      id, page_number, model_offset, completed
+      id,
+      page_number,
+      model_offset,
+      completed
     ) VALUES (1, 1, 0, 0)
   `).run();
 
   const result = await env.DB.prepare(`
-    SELECT page_number, model_offset, completed, cycle_started_at
+    SELECT
+      page_number,
+      model_offset,
+      completed,
+      cycle_started_at
     FROM sync_progress
     WHERE id = 1
   `).first<SyncProgress>();
 
-  if (!result) throw new Error("无法读取模型同步进度");
+  if (!result) {
+    throw new Error("无法读取模型同步进度");
+  }
+
   return result;
 }
 
+/**
+ * 更新同步进度，并立即从 D1 重新读取验证。
+ */
 async function updateProgress(
   env: Env,
   page: number,
@@ -61,20 +81,63 @@ async function updateProgress(
   completed: boolean,
   cycleStartedAt: string
 ): Promise<void> {
-  await env.DB.prepare(`
+  const expectedCompleted = completed ? 1 : 0;
+
+  const result = await env.DB.prepare(`
     UPDATE sync_progress
-    SET page_number = ?,
-        model_offset = ?,
-        completed = ?,
-        cycle_started_at = ?,
-        updated_at = CURRENT_TIMESTAMP
+    SET
+      page_number = ?,
+      model_offset = ?,
+      completed = ?,
+      cycle_started_at = ?,
+      updated_at = CURRENT_TIMESTAMP
     WHERE id = 1
   `).bind(
     page,
     offset,
-    completed ? 1 : 0,
+    expectedCompleted,
     cycleStartedAt
   ).run();
+
+  const progress = await env.DB.prepare(`
+    SELECT
+      page_number,
+      model_offset,
+      completed,
+      updated_at
+    FROM sync_progress
+    WHERE id = 1
+  `).first<VerifiedProgress>();
+
+  if (!progress) {
+    throw new Error(
+      "同步进度更新失败：无法读取更新后的记录"
+    );
+  }
+
+  const actualPage = Number(progress.page_number);
+  const actualOffset = Number(progress.model_offset);
+  const actualCompleted = Number(progress.completed);
+
+  if (
+    actualPage !== page ||
+    actualOffset !== offset ||
+    actualCompleted !== expectedCompleted
+  ) {
+    throw new Error(
+      `同步进度校验失败：` +
+      `期望 page=${page}, offset=${offset}, completed=${expectedCompleted}；` +
+      `实际 page=${actualPage}, offset=${actualOffset}, completed=${actualCompleted}`
+    );
+  }
+
+  console.log("同步进度已验证:", {
+    page: actualPage,
+    offset: actualOffset,
+    completed: actualCompleted,
+    updatedAt: progress.updated_at,
+    changes: result.meta?.changes
+  });
 }
 
 function advancePage(
@@ -84,7 +147,10 @@ function advancePage(
 ): PageAdvance {
   if (totalCount !== null) {
     const totalPages = Math.ceil(totalCount / PAGE_SIZE);
-    const reachablePages = Math.min(totalPages, MAX_API_PAGES);
+    const reachablePages = Math.min(
+      totalPages,
+      MAX_API_PAGES
+    );
 
     if (totalPages === 0 || page >= reachablePages) {
       return {
@@ -229,8 +295,6 @@ async function saveModel(
     const filePath = file.filename;
     const fileName = filePath.split("/").pop() || filePath;
 
-    // 线上 id 是 TEXT 主键，没有自增默认值。
-    // 使用模型 ID + 完整文件路径生成稳定 ID。
     const fileId = `${model.id}:${filePath}`;
 
     statements.push(
@@ -264,15 +328,18 @@ async function removeModel(
 ): Promise<void> {
   await env.DB.batch([
     env.DB.prepare(`
-      DELETE FROM model_files WHERE model_id = ?
+      DELETE FROM model_files
+      WHERE model_id = ?
     `).bind(modelId),
 
     env.DB.prepare(`
-      DELETE FROM weekly_hot WHERE model_id = ?
+      DELETE FROM weekly_hot
+      WHERE model_id = ?
     `).bind(modelId),
 
     env.DB.prepare(`
-      DELETE FROM models WHERE id = ?
+      DELETE FROM models
+      WHERE id = ?
     `).bind(modelId)
   ]);
 }
@@ -295,6 +362,7 @@ async function processModel(
   model.has_gguf = true;
 
   await saveModel(env, model);
+
   return true;
 }
 
@@ -336,7 +404,8 @@ async function clearFailure(
   modelId: string
 ): Promise<void> {
   await env.DB.prepare(`
-    DELETE FROM sync_failures WHERE model_id = ?
+    DELETE FROM sync_failures
+    WHERE model_id = ?
   `).bind(modelId).run();
 }
 
@@ -376,12 +445,19 @@ async function getDueFailures(
   limit: number
 ): Promise<any[]> {
   const result = await env.DB.prepare(`
-    SELECT model_id, model_json, attempts, last_error
+    SELECT
+      model_id,
+      model_json,
+      attempts,
+      last_error
     FROM sync_failures
     WHERE next_retry_at <= ?
     ORDER BY next_retry_at ASC
     LIMIT ?
-  `).bind(Date.now(), limit).all<any>();
+  `).bind(
+    Date.now(),
+    limit
+  ).all<any>();
 
   return result.results || [];
 }
@@ -413,9 +489,12 @@ async function retryFailures(
     try {
       const result = await processModel(env, model);
 
-      if (result) saved++;
+      if (result) {
+        saved++;
+      }
 
       await clearFailure(env, model.id);
+
     } catch (error) {
       failed++;
 
@@ -435,7 +514,11 @@ async function retryFailures(
     scanned++;
   }
 
-  return { scanned, saved, failed };
+  return {
+    scanned,
+    saved,
+    failed
+  };
 }
 
 export async function syncCatalog(
@@ -447,7 +530,9 @@ export async function syncCatalog(
   let limitReached = false;
 
   const startedAt = new Date().toISOString();
-  const baseUrl = env.MODELSCOPE_BASE_URL || "https://modelscope.cn";
+
+  const baseUrl =
+    env.MODELSCOPE_BASE_URL || "https://modelscope.cn";
 
   try {
     const retryResult = await retryFailures(
@@ -466,7 +551,16 @@ export async function syncCatalog(
     let page = Number(progress.page_number) || 1;
     let offset = Number(progress.model_offset) || 0;
     let completed = Number(progress.completed) === 1;
-    let cycleStartedAt = progress.cycle_started_at || startedAt;
+
+    let cycleStartedAt =
+      progress.cycle_started_at || startedAt;
+
+    console.log("读取同步进度:", {
+      page,
+      offset,
+      completed,
+      cycleStartedAt
+    });
 
     if (completed) {
       page = 1;
@@ -488,7 +582,10 @@ export async function syncCatalog(
     let cachedTotalCount: number | null = null;
     let cachedReturnedCount = 0;
 
-    while (processed < MAX_MODELS_PER_RUN && !completed) {
+    while (
+      processed < MAX_MODELS_PER_RUN &&
+      !completed
+    ) {
       if (page > MAX_API_PAGES) {
         completed = true;
         limitReached = true;
@@ -507,7 +604,10 @@ export async function syncCatalog(
       if (cachedPage !== page) {
         console.log(`获取 ModelScope 第 ${page} 页`);
 
-        const result = await searchPublicModels(baseUrl, page);
+        const result = await searchPublicModels(
+          baseUrl,
+          page
+        );
 
         cachedPage = page;
         cachedModels = result.models;
@@ -543,7 +643,9 @@ export async function syncCatalog(
         page = next.page;
         offset = next.offset;
         completed = next.completed;
-        limitReached = limitReached || next.limitReached;
+
+        limitReached =
+          limitReached || next.limitReached;
 
         await updateProgress(
           env,
@@ -559,11 +661,20 @@ export async function syncCatalog(
       const model = cachedModels[offset];
 
       try {
-        const result = await processModel(env, model);
+        const result = await processModel(
+          env,
+          model
+        );
 
-        await clearFailure(env, model.id);
+        await clearFailure(
+          env,
+          model.id
+        );
 
-        if (result) saved++;
+        if (result) {
+          saved++;
+        }
+
       } catch (error) {
         failed++;
 
@@ -576,7 +687,12 @@ export async function syncCatalog(
         );
 
         try {
-          await recordFailure(env, model, message);
+          await recordFailure(
+            env,
+            model,
+            message
+          );
+
         } catch (queueError) {
           console.error(
             "失败模型加入重试队列失败:",
@@ -603,7 +719,9 @@ export async function syncCatalog(
         page = next.page;
         offset = next.offset;
         completed = next.completed;
-        limitReached = limitReached || next.limitReached;
+
+        limitReached =
+          limitReached || next.limitReached;
       }
 
       await updateProgress(
@@ -624,11 +742,16 @@ export async function syncCatalog(
     let endingMessage: string;
 
     if (limitReached) {
-      endingMessage = `已达到分页边界，本轮最多扫描 ${MAX_API_RESULTS} 条模型记录。`;
+      endingMessage =
+        `已达到分页边界，本轮最多扫描 ${MAX_API_RESULTS} 条模型记录。`;
+
     } else if (completed) {
-      endingMessage = "本轮公开模型目录已遍历完成。";
+      endingMessage =
+        "本轮公开模型目录已遍历完成。";
+
     } else {
-      endingMessage = `下次将从第 ${page} 页继续扫描。`;
+      endingMessage =
+        `下次将从第 ${page} 页继续扫描。`;
     }
 
     const message =
@@ -647,12 +770,20 @@ export async function syncCatalog(
 
     console.log(message);
 
-    return { scanned, saved, failed, message };
+    return {
+      scanned,
+      saved,
+      failed,
+      message
+    };
 
   } catch (error) {
     const message = errorMessage(error);
 
-    console.error("同步任务失败:", message);
+    console.error(
+      "同步任务失败:",
+      message
+    );
 
     try {
       await saveSyncLog(
@@ -664,8 +795,12 @@ export async function syncCatalog(
         failed + 1,
         message
       );
+
     } catch (logError) {
-      console.error("写入同步日志失败:", logError);
+      console.error(
+        "写入同步日志失败:",
+        logError
+      );
     }
 
     return {
