@@ -65,7 +65,192 @@ async function getLastSync(env: Env) {
   `).first();
 }
 
-// 获取模型列表
+// ==============================
+// ModelScope 单模型诊断接口
+// ==============================
+
+async function debugModelCheck(
+  env: Env,
+  url: URL,
+  origin: string
+): Promise<Response> {
+  const id = (
+    url.searchParams.get("id") || ""
+  ).trim();
+
+  if (!id) {
+    return json({
+      success: false,
+      stage: "parameter",
+      error: "Missing model id"
+    }, 400, origin);
+  }
+
+  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(id)) {
+    return json({
+      success: false,
+      stage: "parameter",
+      error: "Invalid model id format",
+      modelId: id
+    }, 400, origin);
+  }
+
+  const baseUrl = (
+    env.MODELSCOPE_BASE_URL ||
+    "https://modelscope.cn"
+  ).replace(/\/+$/, "");
+
+  const apiUrl =
+    `${baseUrl}/api/v1/models/${encodeURIComponent(id)}/repo/files?Recursive=true`;
+
+  try {
+    console.log("开始诊断 ModelScope 模型:", id);
+    console.log("请求地址:", apiUrl);
+
+    const response = await fetch(apiUrl, {
+      method: "GET",
+      headers: {
+        "Accept": "application/json",
+        "User-Agent": "LianggongModelCatalog-Debug/1.0"
+      },
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const raw = await response.text();
+
+    let data: any;
+
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return json({
+        success: false,
+        stage: "json_parse",
+        modelId: id,
+        httpStatus: response.status,
+        responsePreview: raw.slice(0, 3000)
+      }, 200, origin);
+    }
+
+    const files =
+      data?.Data?.Files ??
+      data?.data?.Files ??
+      data?.data?.files ??
+      data?.Files ??
+      data?.files ??
+      [];
+
+    if (!response.ok) {
+      return json({
+        success: false,
+        stage: "http_error",
+        modelId: id,
+        httpStatus: response.status,
+        apiCode: data?.Code ?? data?.code ?? null,
+        apiMessage: data?.Message ?? data?.message ?? null,
+        response: data
+      }, 200, origin);
+    }
+
+    if (!Array.isArray(files)) {
+      return json({
+        success: false,
+        stage: "files_parse",
+        modelId: id,
+        httpStatus: response.status,
+        apiCode: data?.Code ?? data?.code ?? null,
+        apiMessage: data?.Message ?? data?.message ?? null,
+        rawKeys: Object.keys(data || {}),
+        filesType: typeof files,
+        responsePreview: JSON.stringify(data).slice(0, 3000)
+      }, 200, origin);
+    }
+
+    const ggufFiles = files.filter((file: any) => {
+      const type = String(
+        file?.Type ?? file?.type ?? ""
+      ).toLowerCase();
+
+      const path = String(
+        file?.Path ??
+        file?.path ??
+        file?.Name ??
+        file?.name ??
+        ""
+      );
+
+      return (
+        type === "blob" &&
+        path.toLowerCase().endsWith(".gguf")
+      );
+    });
+
+    const resultFiles = ggufFiles.map((file: any) => {
+      const path = String(
+        file.Path ??
+        file.path ??
+        file.Name ??
+        file.name ??
+        ""
+      );
+
+      const encodedPath = path
+        .split("/")
+        .map((part: string) => encodeURIComponent(part))
+        .join("/");
+
+      return {
+        name:
+          file.Name ??
+          file.name ??
+          path.split("/").pop(),
+        path,
+        type: file.Type ?? file.type ?? null,
+        size: file.Size ?? file.size ?? 0,
+        downloadUrl:
+          `${baseUrl}/models/${id}/resolve/master/${encodedPath}`
+      };
+    });
+
+    console.log(
+      `模型诊断完成：${id}，文件 ${files.length} 个，GGUF ${resultFiles.length} 个`
+    );
+
+    return json({
+      success: true,
+      stage: "completed",
+      modelId: id,
+      httpStatus: response.status,
+      apiCode: data?.Code ?? data?.code ?? null,
+      apiMessage: data?.Message ?? data?.message ?? null,
+      filesIsArray: true,
+      totalFiles: files.length,
+      ggufCount: resultFiles.length,
+      ggufFiles: resultFiles,
+      rawKeys: Object.keys(data || {}),
+      fileSample: files.slice(0, 5)
+    }, 200, origin);
+
+  } catch (error) {
+    const message = error instanceof Error
+      ? error.message
+      : String(error);
+
+    console.error("模型诊断请求失败:", id, message);
+
+    return json({
+      success: false,
+      stage: "request_failed",
+      modelId: id,
+      error: message
+    }, 200, origin);
+  }
+}
+
+// ==============================
+// 模型列表
+// ==============================
+
 async function getModels(
   env: Env,
   url: URL
@@ -177,7 +362,10 @@ async function getModels(
   };
 }
 
-// 获取模型详情
+// ==============================
+// 模型详情
+// ==============================
+
 async function getModelDetail(
   env: Env,
   id: string
@@ -212,7 +400,10 @@ async function getModelDetail(
   };
 }
 
-// 获取每周热门
+// ==============================
+// 每周热门
+// ==============================
+
 async function getWeeklyHot(env: Env) {
   const weekStart = getMonday(new Date());
 
@@ -334,7 +525,10 @@ async function calculateWeeklyHot(env: Env) {
   };
 }
 
-// 获取同步进度
+// ==============================
+// 同步进度
+// ==============================
+
 async function getSyncProgress(env: Env) {
   try {
     return await env.DB.prepare(`
@@ -353,7 +547,10 @@ async function getSyncProgress(env: Env) {
   }
 }
 
-// 尝试取得同步锁
+// ==============================
+// 同步锁
+// ==============================
+
 async function acquireSyncLock(
   env: Env,
   source: string,
@@ -456,7 +653,10 @@ async function releaseSyncLock(
   `).bind(source).run();
 }
 
+// ==============================
 // 匿名手动同步
+// ==============================
+
 async function handleManualSync(
   env: Env,
   origin: string
@@ -534,7 +734,10 @@ async function handleManualSync(
   }
 }
 
-// 处理 HTTP 请求
+// ==============================
+// HTTP 请求处理
+// ==============================
+
 async function handleRequest(
   request: Request,
   env: Env
@@ -580,20 +783,31 @@ async function handleRequest(
       );
     }
 
+    // 模型诊断路由
+    if (path === "/api/debug/model-check") {
+      return await debugModelCheck(
+        env,
+        url,
+        origin
+      );
+    }
+
     // API 首页
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.2.0",
+        version: "1.3.0",
         anonymousCollection: true,
         manualSync: true,
+        modelDebug: true,
 
         routes: [
           "/api/models",
           "/api/models/weekly-hot",
           "/api/models/sync-status",
           "/api/models/sync (POST)",
-          "/api/models/:id"
+          "/api/models/:id",
+          "/api/debug/model-check"
         ]
       }, 200, origin);
     }
@@ -719,7 +933,10 @@ async function handleRequest(
   }
 }
 
+// ==============================
 // Cloudflare Worker 入口
+// ==============================
+
 export default {
   fetch(
     request: Request,
