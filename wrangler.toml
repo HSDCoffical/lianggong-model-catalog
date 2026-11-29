@@ -13,8 +13,4 @@ CORS_ORIGIN = "*"
 MODELSCOPE_BASE_URL = "https://modelscope.cn"
 
 [triggers]
-crons = [
-  "*/10 * * * *",
-  "0 20 * * SUN"
-]
-]
+crons = ["*/10 * * * *", "0 20 * * SUN"]
