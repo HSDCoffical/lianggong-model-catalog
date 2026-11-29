@@ -21,7 +21,10 @@ function json(
   });
 }
 
-function parseJson(value: unknown, fallback: unknown = []) {
+function parseJson(
+  value: unknown,
+  fallback: unknown = []
+) {
   if (typeof value !== "string") return fallback;
 
   try {
@@ -59,10 +62,20 @@ async function getLastSync(env: Env) {
 }
 
 // 获取模型列表
-async function getModels(env: Env, url: URL) {
-  const keyword = (url.searchParams.get("q") || "").trim();
-  const sort = url.searchParams.get("sort") || "downloads";
-  const tag = (url.searchParams.get("tag") || "").trim();
+async function getModels(
+  env: Env,
+  url: URL
+) {
+  const keyword = (
+    url.searchParams.get("q") || ""
+  ).trim();
+
+  const sort =
+    url.searchParams.get("sort") || "downloads";
+
+  const tag = (
+    url.searchParams.get("tag") || ""
+  ).trim();
 
   const page = Math.max(
     1,
@@ -71,12 +84,18 @@ async function getModels(env: Env, url: URL) {
 
   const limit = Math.min(
     50,
-    Math.max(1, Number(url.searchParams.get("limit") || 20))
+    Math.max(
+      1,
+      Number(url.searchParams.get("limit") || 20)
+    )
   );
 
   const offset = (page - 1) * limit;
 
-  const conditions: string[] = ["has_gguf = 1"];
+  const conditions: string[] = [
+    "has_gguf = 1"
+  ];
+
   const values: (string | number)[] = [];
 
   if (keyword) {
@@ -85,6 +104,7 @@ async function getModels(env: Env, url: URL) {
     );
 
     const q = `%${keyword}%`;
+
     values.push(q, q, q);
   }
 
@@ -106,7 +126,8 @@ async function getModels(env: Env, url: URL) {
     SELECT COUNT(*) AS total
     FROM models
     WHERE ${where}
-  `).bind(...values).first<{ total: number }>();
+  `).bind(...values)
+    .first<{ total: number }>();
 
   const result = await env.DB.prepare(`
     SELECT
@@ -127,7 +148,11 @@ async function getModels(env: Env, url: URL) {
     WHERE ${where}
     ORDER BY ${orderBy}
     LIMIT ? OFFSET ?
-  `).bind(...values, limit, offset).all<any>();
+  `).bind(
+    ...values,
+    limit,
+    offset
+  ).all<any>();
 
   return {
     models: result.results.map((item: any) => ({
@@ -136,6 +161,7 @@ async function getModels(env: Env, url: URL) {
       has_gguf: Boolean(item.has_gguf),
       opinions: []
     })),
+
     pagination: {
       page,
       limit,
@@ -148,11 +174,15 @@ async function getModels(env: Env, url: URL) {
 }
 
 // 获取模型详情
-async function getModelDetail(env: Env, id: string) {
+async function getModelDetail(
+  env: Env,
+  id: string
+) {
   const model = await env.DB.prepare(`
     SELECT *
     FROM models
-    WHERE id = ? AND has_gguf = 1
+    WHERE id = ?
+      AND has_gguf = 1
   `).bind(id).first<any>();
 
   if (!model) {
@@ -209,7 +239,9 @@ async function getWeeklyHot(env: Env) {
 
   return {
     week: weekStart,
-    updatedAt: result.results[0]?.created_at || null,
+    updatedAt:
+      result.results[0]?.created_at || null,
+
     models: result.results.map((item: any) => ({
       ...item,
       tags: parseJson(item.tags)
@@ -298,6 +330,25 @@ async function calculateWeeklyHot(env: Env) {
   };
 }
 
+// 获取同步进度
+async function getSyncProgress(env: Env) {
+  try {
+    return await env.DB.prepare(`
+      SELECT
+        page_number,
+        model_offset,
+        completed,
+        cycle_started_at,
+        updated_at
+      FROM sync_progress
+      WHERE id = 1
+    `).first<any>();
+  } catch (error) {
+    console.error("读取同步进度失败:", error);
+    return null;
+  }
+}
+
 // 尝试取得同步锁
 async function acquireSyncLock(
   env: Env,
@@ -311,6 +362,7 @@ async function acquireSyncLock(
   const now = Date.now();
 
   const lockUntil = now + SYNC_LOCK_MS;
+
   const nextAllowedAt = applyCooldown
     ? now + MANUAL_COOLDOWN_MS
     : now;
@@ -344,23 +396,36 @@ async function acquireSyncLock(
   ).run();
 
   if (Number(result.meta.changes || 0) > 0) {
-    return { acquired: true };
+    return {
+      acquired: true
+    };
   }
 
   const control = await env.DB.prepare(`
-    SELECT locked_until, next_allowed_at
+    SELECT
+      locked_until,
+      next_allowed_at
     FROM sync_control
     WHERE id = 1
   `).first<any>();
 
-  const lockedUntil = Number(control?.locked_until || 0);
-  const nextAllowed = Number(control?.next_allowed_at || 0);
+  const lockedUntil = Number(
+    control?.locked_until || 0
+  );
+
+  const nextAllowed = Number(
+    control?.next_allowed_at || 0
+  );
 
   const locked = lockedUntil > now;
 
   return {
     acquired: false,
-    status: locked ? "running" : "cooldown",
+
+    status: locked
+      ? "running"
+      : "cooldown",
+
     retryAfter: Math.max(
       0,
       Math.ceil(
@@ -392,7 +457,8 @@ async function handleManualSync(
   env: Env,
   origin: string
 ): Promise<Response> {
-  const triggerSource = `manual:${crypto.randomUUID()}`;
+  const triggerSource =
+    `manual:${crypto.randomUUID()}`;
 
   const lock = await acquireSyncLock(
     env,
@@ -404,15 +470,20 @@ async function handleManualSync(
     return json({
       success: false,
       status: lock.status,
+
       message: lock.status === "running"
         ? "已有同步任务正在执行，请稍后再试。"
         : "同步请求过于频繁，请稍后再试。",
+
       retryAfter: lock.retryAfter
     }, 409, origin);
   }
 
   try {
-    console.log("收到匿名手动同步请求:", triggerSource);
+    console.log(
+      "收到匿名手动同步请求:",
+      triggerSource
+    );
 
     const result = await syncCatalog(env);
 
@@ -438,6 +509,7 @@ async function handleManualSync(
     return json({
       success: false,
       status: "failed",
+
       message: error instanceof Error
         ? error.message
         : "同步任务发生未知错误"
@@ -445,9 +517,15 @@ async function handleManualSync(
 
   } finally {
     try {
-      await releaseSyncLock(env, triggerSource);
+      await releaseSyncLock(
+        env,
+        triggerSource
+      );
     } catch (error) {
-      console.error("释放同步锁失败:", error);
+      console.error(
+        "释放同步锁失败:",
+        error
+      );
     }
   }
 }
@@ -458,28 +536,36 @@ async function handleRequest(
   env: Env
 ): Promise<Response> {
   const url = new URL(request.url);
+
   const origin = env.CORS_ORIGIN || "*";
-  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  const path =
+    url.pathname.replace(/\/+$/, "") || "/";
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: {
         "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Methods":
+          "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers":
+          "Content-Type",
         "Cache-Control": "no-store"
       }
     });
   }
 
   try {
-    // 手动同步接口必须放在 GET 方法判断之前
+    // 手动同步路由
     if (
       request.method === "POST" &&
       path === "/api/models/sync"
     ) {
-      return await handleManualSync(env, origin);
+      return await handleManualSync(
+        env,
+        origin
+      );
     }
 
     if (request.method !== "GET") {
@@ -490,12 +576,14 @@ async function handleRequest(
       );
     }
 
+    // API 首页
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.0.2",
+        version: "1.1.0",
         anonymousCollection: true,
         manualSync: true,
+
         routes: [
           "/api/models",
           "/api/models/weekly-hot",
@@ -506,20 +594,25 @@ async function handleRequest(
       }, 200, origin);
     }
 
+    // 模型列表
     if (path === "/api/models") {
       const data = await getModels(env, url);
 
-      const lastSyncedAt = await env.DB.prepare(`
-        SELECT MAX(synced_at) AS lastSyncedAt
-        FROM models
-      `).first<any>();
+      const lastSyncedAt =
+        await env.DB.prepare(`
+          SELECT MAX(synced_at) AS lastSyncedAt
+          FROM models
+        `).first<any>();
 
       return json({
         ...data,
-        lastSyncedAt: lastSyncedAt?.lastSyncedAt || null
+
+        lastSyncedAt:
+          lastSyncedAt?.lastSyncedAt || null
       }, 200, origin);
     }
 
+    // 每周热门
     if (path === "/api/models/weekly-hot") {
       return json(
         await getWeeklyHot(env),
@@ -528,6 +621,7 @@ async function handleRequest(
       );
     }
 
+    // 同步状态
     if (path === "/api/models/sync-status") {
       const control = await env.DB.prepare(`
         SELECT
@@ -539,23 +633,53 @@ async function handleRequest(
         WHERE id = 1
       `).first<any>();
 
+      const progress =
+        await getSyncProgress(env);
+
+      const lastSync =
+        await getLastSync(env);
+
       return json({
-        lastSync: await getLastSync(env),
+        lastSync,
+
         anonymous: true,
         tokenUsed: false,
-        syncRunning: Number(control?.locked_until || 0) > Date.now(),
-        lockedUntil: control?.locked_until || null,
-        nextAllowedAt: control?.next_allowed_at || null,
-        lastTriggeredAt: control?.last_triggered_at || null
+
+        syncRunning:
+          Number(control?.locked_until || 0) >
+          Date.now(),
+
+        lockedUntil:
+          control?.locked_until || null,
+
+        nextAllowedAt:
+          control?.next_allowed_at || null,
+
+        lastTriggeredAt:
+          control?.last_triggered_at || null,
+
+        progress: progress
+          ? {
+              page: progress.page_number,
+              offset: progress.model_offset,
+              completed: Boolean(progress.completed),
+              cycleStartedAt:
+                progress.cycle_started_at,
+              updatedAt:
+                progress.updated_at
+            }
+          : null
       }, 200, origin);
     }
 
+    // 模型详情
     if (path.startsWith("/api/models/")) {
       const id = decodeURIComponent(
         path.slice("/api/models/".length)
       );
 
-      const model = await getModelDetail(env, id);
+      const model =
+        await getModelDetail(env, id);
 
       if (!model) {
         return json(
@@ -565,7 +689,11 @@ async function handleRequest(
         );
       }
 
-      return json({ model }, 200, origin);
+      return json(
+        { model },
+        200,
+        origin
+      );
     }
 
     return json(
@@ -600,16 +728,20 @@ export default {
   ): Promise<void> {
     console.log("Cron:", controller.cron);
 
-    const isDaily = controller.cron === "58 19 * * *";
-    const isWeekly = controller.cron === "0 20 * * SUN";
+    const isBatch =
+      controller.cron === "*/10 * * * *";
 
-    if (!isDaily && !isWeekly) {
+    const isWeekly =
+      controller.cron === "0 20 * * SUN";
+
+    if (!isBatch && !isWeekly) {
       return;
     }
 
-    const triggerSource = `cron:${controller.cron}:${crypto.randomUUID()}`;
+    const triggerSource =
+      `cron:${controller.cron}:${crypto.randomUUID()}`;
 
-    // 定时任务也使用同一把锁，避免与手动同步重叠
+    // 定时任务和手动任务共用同一把锁
     const lock = await acquireSyncLock(
       env,
       triggerSource,
@@ -618,14 +750,16 @@ export default {
 
     if (!lock.acquired) {
       console.log(
-        "定时同步跳过，已有任务执行中:",
+        "定时同步跳过:",
         lock.status
       );
+
       return;
     }
 
     try {
-      const syncResult = await syncCatalog(env);
+      const syncResult =
+        await syncCatalog(env);
 
       console.log(
         "定时同步结果:",
@@ -633,20 +767,32 @@ export default {
       );
 
       if (isWeekly) {
-        const hotResult = await calculateWeeklyHot(env);
+        const hotResult =
+          await calculateWeeklyHot(env);
 
         console.log(
           "每周热门计算结果:",
           JSON.stringify(hotResult)
         );
       }
+
     } catch (error) {
-      console.error("定时任务执行失败:", error);
+      console.error(
+        "定时任务执行失败:",
+        error
+      );
+
     } finally {
       try {
-        await releaseSyncLock(env, triggerSource);
+        await releaseSyncLock(
+          env,
+          triggerSource
+        );
       } catch (error) {
-        console.error("定时任务释放锁失败:", error);
+        console.error(
+          "定时任务释放锁失败:",
+          error
+        );
       }
     }
   }
