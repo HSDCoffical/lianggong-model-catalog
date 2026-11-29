@@ -1,8 +1,11 @@
-import type { Env } from "./types"; 
+import type { Env } from "./types";
 import { syncCatalog } from "./sync";
 
+// 手动同步冷却时间：10 分钟
 const MANUAL_COOLDOWN_MS = 10 * 60 * 1000;
-const SYNC_LOCK_MS = 30 * 60 * 1000;
+
+// 同步锁有效期：5 分钟
+const SYNC_LOCK_MS = 5 * 60 * 1000;
 
 function json(
   data: unknown,
@@ -580,7 +583,7 @@ async function handleRequest(
     if (path === "/") {
       return json({
         name: "凉宫数据模型目录 API",
-        version: "1.1.0",
+        version: "1.2.0",
         anonymousCollection: true,
         manualSync: true,
 
@@ -639,18 +642,20 @@ async function handleRequest(
       const lastSync =
         await getLastSync(env);
 
+      const now = Date.now();
+      const lockedUntil =
+        Number(control?.locked_until || 0);
+
       return json({
         lastSync,
 
         anonymous: true,
         tokenUsed: false,
 
-        syncRunning:
-          Number(control?.locked_until || 0) >
-          Date.now(),
+        syncRunning: lockedUntil > now,
 
         lockedUntil:
-          control?.locked_until || null,
+          lockedUntil > 0 ? lockedUntil : null,
 
         nextAllowedAt:
           control?.next_allowed_at || null,
