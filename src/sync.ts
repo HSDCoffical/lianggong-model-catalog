@@ -15,6 +15,8 @@ const MAX_MODELS_PER_RUN = 5;
 const MAX_API_RESULTS = 3000;
 const MAX_API_PAGES = MAX_API_RESULTS / PAGE_SIZE;
 
+const RETRY_DELAY = 5 * 60 * 1000;
+
 interface SyncProgress {
   page_number: number;
   model_offset: number;
@@ -31,6 +33,12 @@ interface PageAdvance {
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error);
 }
 
 async function getProgress(
@@ -123,6 +131,7 @@ function advancePage(
     };
   }
 
+  // 没有 total_count 时使用实际返回数量判断
   if (returnedCount < PAGE_SIZE) {
     return {
       page,
@@ -149,100 +158,92 @@ function advancePage(
   };
 }
 
+/**
+ * 保存模型及文件
+ * 一个 D1 batch 完成全部写入
+ */
 async function saveModel(
   env: Env,
   model: ModelItem
 ): Promise<void> {
   const now = new Date().toISOString();
 
-  const modelStatement = env.DB.prepare(`
-    INSERT INTO models (
-      id,
-      name,
-      owner,
-      repo,
-      description,
-      downloads,
-      likes,
-      license,
-      tags,
-      model_url,
-      has_gguf,
-      updated_at,
-      synced_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-
-    ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
-      owner = excluded.owner,
-      repo = excluded.repo,
-      description = excluded.description,
-      downloads = excluded.downloads,
-      likes = excluded.likes,
-      license = excluded.license,
-      tags = excluded.tags,
-      model_url = excluded.model_url,
-      has_gguf = excluded.has_gguf,
-      updated_at = excluded.updated_at,
-      synced_at = excluded.synced_at
-  `).bind(
-    model.id,
-    model.name,
-    model.owner,
-    model.repo,
-    model.description || "",
-    model.downloads || 0,
-    model.likes || 0,
-    model.license || "",
-    JSON.stringify(model.tags || []),
-    model.model_url,
-    1,
-    model.updated_at || null,
-    now
-  );
-
-  const statsStatement = env.DB.prepare(`
-    INSERT INTO model_stats_daily (
-      model_id,
-      downloads,
-      likes,
-      stat_date
-    )
-    VALUES (?, ?, ?, ?)
-
-    ON CONFLICT(model_id, stat_date) DO UPDATE SET
-      downloads = excluded.downloads,
-      likes = excluded.likes
-  `).bind(
-    model.id,
-    model.downloads || 0,
-    model.likes || 0,
-    today()
-  );
-
-  await env.DB.batch([
-    modelStatement,
-    statsStatement
-  ]);
-}
-
-async function saveFiles(
-  env: Env,
-  modelId: string,
-  files: ModelItem["files"]
-): Promise<void> {
   const statements = [
+    env.DB.prepare(`
+      INSERT INTO models (
+        id,
+        name,
+        owner,
+        repo,
+        description,
+        downloads,
+        likes,
+        license,
+        tags,
+        model_url,
+        has_gguf,
+        updated_at,
+        synced_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        owner = excluded.owner,
+        repo = excluded.repo,
+        description = excluded.description,
+        downloads = excluded.downloads,
+        likes = excluded.likes,
+        license = excluded.license,
+        tags = excluded.tags,
+        model_url = excluded.model_url,
+        has_gguf = 1,
+        updated_at = excluded.updated_at,
+        synced_at = excluded.synced_at
+    `).bind(
+      model.id,
+      model.name,
+      model.owner,
+      model.repo,
+      model.description || "",
+      model.downloads || 0,
+      model.likes || 0,
+      model.license || "",
+      JSON.stringify(model.tags || []),
+      model.model_url,
+      model.updated_at || null,
+      now
+    ),
+
     env.DB.prepare(`
       DELETE FROM model_files
       WHERE model_id = ?
-    `).bind(modelId)
+    `).bind(model.id),
+
+    env.DB.prepare(`
+      INSERT INTO model_stats_daily (
+        model_id,
+        downloads,
+        likes,
+        stat_date
+      )
+      VALUES (?, ?, ?, ?)
+
+      ON CONFLICT(model_id, stat_date) DO UPDATE SET
+        downloads = excluded.downloads,
+        likes = excluded.likes
+    `).bind(
+      model.id,
+      model.downloads || 0,
+      model.likes || 0,
+      today()
+    )
   ];
 
-  for (const file of files) {
+  for (const file of model.files || []) {
     statements.push(
       env.DB.prepare(`
-        INSERT OR REPLACE INTO model_files (
+        INSERT INTO model_files (
           model_id,
           filename,
           size,
@@ -250,7 +251,7 @@ async function saveFiles(
         )
         VALUES (?, ?, ?, ?)
       `).bind(
-        modelId,
+        model.id,
         file.filename,
         file.size,
         file.download_url
@@ -261,34 +262,34 @@ async function saveFiles(
   await env.DB.batch(statements);
 }
 
-async function saveSyncLog(
+/**
+ * 确认模型没有 GGUF 文件时清除过期记录
+ */
+async function removeModel(
   env: Env,
-  startedAt: string,
-  status: string,
-  scanned: number,
-  saved: number,
-  message: string
+  modelId: string
 ): Promise<void> {
-  await env.DB.prepare(`
-    INSERT INTO sync_logs (
-      started_at,
-      finished_at,
-      status,
-      scanned,
-      imported,
-      message
-    )
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).bind(
-    startedAt,
-    new Date().toISOString(),
-    status,
-    scanned,
-    saved,
-    message
-  ).run();
+  await env.DB.batch([
+    env.DB.prepare(`
+      DELETE FROM model_files
+      WHERE model_id = ?
+    `).bind(modelId),
+
+    env.DB.prepare(`
+      DELETE FROM weekly_hot
+      WHERE model_id = ?
+    `).bind(modelId),
+
+    env.DB.prepare(`
+      DELETE FROM models
+      WHERE id = ?
+    `).bind(modelId)
+  ]);
 }
 
+/**
+ * 处理一个模型
+ */
 async function processModel(
   env: Env,
   model: ModelItem
@@ -300,6 +301,7 @@ async function processModel(
   );
 
   if (files.length === 0) {
+    await removeModel(env, model.id);
     return false;
   }
 
@@ -307,11 +309,192 @@ async function processModel(
   model.has_gguf = true;
 
   await saveModel(env, model);
-  await saveFiles(env, model.id, files);
 
   return true;
 }
 
+/**
+ * 记录失败模型
+ */
+async function recordFailure(
+  env: Env,
+  model: ModelItem,
+  error: string
+): Promise<void> {
+  const now = Date.now();
+
+  await env.DB.prepare(`
+    INSERT INTO sync_failures (
+      model_id,
+      model_json,
+      attempts,
+      last_error,
+      next_retry_at,
+      created_at,
+      updated_at
+    )
+    VALUES (?, ?, 1, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+
+    ON CONFLICT(model_id) DO UPDATE SET
+      model_json = excluded.model_json,
+      attempts = sync_failures.attempts + 1,
+      last_error = excluded.last_error,
+      next_retry_at = excluded.next_retry_at,
+      updated_at = CURRENT_TIMESTAMP
+  `).bind(
+    model.id,
+    JSON.stringify(model),
+    error,
+    now + RETRY_DELAY
+  ).run();
+}
+
+/**
+ * 删除已经处理成功的失败记录
+ */
+async function clearFailure(
+  env: Env,
+  modelId: string
+): Promise<void> {
+  await env.DB.prepare(`
+    DELETE FROM sync_failures
+    WHERE model_id = ?
+  `).bind(modelId).run();
+}
+
+/**
+ * 写入新版同步日志
+ */
+async function saveSyncLog(
+  env: Env,
+  startedAt: string,
+  status: string,
+  scanned: number,
+  saved: number,
+  failed: number,
+  message: string
+): Promise<void> {
+  await env.DB.prepare(`
+    INSERT INTO sync_logs_v2 (
+      started_at,
+      finished_at,
+      status,
+      scanned,
+      imported,
+      failed,
+      message
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    startedAt,
+    new Date().toISOString(),
+    status,
+    scanned,
+    saved,
+    failed,
+    message
+  ).run();
+}
+
+/**
+ * 获取到期的失败模型
+ */
+async function getDueFailures(
+  env: Env,
+  limit: number
+): Promise<any[]> {
+  const result = await env.DB.prepare(`
+    SELECT
+      model_id,
+      model_json,
+      attempts,
+      last_error
+    FROM sync_failures
+    WHERE next_retry_at <= ?
+    ORDER BY next_retry_at ASC
+    LIMIT ?
+  `).bind(
+    Date.now(),
+    limit
+  ).all<any>();
+
+  return result.results || [];
+}
+
+/**
+ * 重试失败模型
+ */
+async function retryFailures(
+  env: Env,
+  limit: number
+): Promise<{
+  scanned: number;
+  saved: number;
+  failed: number;
+}> {
+  const failures = await getDueFailures(
+    env,
+    limit
+  );
+
+  let scanned = 0;
+  let saved = 0;
+  let failed = 0;
+
+  for (const item of failures) {
+    let model: ModelItem;
+
+    try {
+      model = JSON.parse(item.model_json);
+    } catch {
+      await clearFailure(env, item.model_id);
+      continue;
+    }
+
+    try {
+      const result = await processModel(
+        env,
+        model
+      );
+
+      if (result) {
+        saved++;
+      }
+
+      await clearFailure(
+        env,
+        model.id
+      );
+
+    } catch (error) {
+      failed++;
+
+      await recordFailure(
+        env,
+        model,
+        errorMessage(error)
+      );
+
+      console.error(
+        "失败模型重试仍然失败:",
+        model.id,
+        errorMessage(error)
+      );
+    }
+
+    scanned++;
+  }
+
+  return {
+    scanned,
+    saved,
+    failed
+  };
+}
+
+/**
+ * 主同步任务
+ */
 export async function syncCatalog(
   env: Env
 ): Promise<SyncResult> {
@@ -327,6 +510,18 @@ export async function syncCatalog(
     "https://modelscope.cn";
 
   try {
+    // 优先处理之前失败的模型
+    const retryResult = await retryFailures(
+      env,
+      MAX_MODELS_PER_RUN
+    );
+
+    scanned += retryResult.scanned;
+    saved += retryResult.saved;
+    failed += retryResult.failed;
+
+    let processed = retryResult.scanned;
+
     const progress = await getProgress(env);
 
     let page =
@@ -356,8 +551,6 @@ export async function syncCatalog(
       );
     }
 
-    let processed = 0;
-
     let cachedPage = 0;
     let cachedModels: ModelItem[] = [];
     let cachedTotalCount: number | null = null;
@@ -382,10 +575,10 @@ export async function syncCatalog(
         break;
       }
 
-      // 每页只请求一次，避免重复消耗子请求
+      // 每页只获取一次目录
       if (cachedPage !== page) {
         console.log(
-          `获取魔搭目录：第 ${page} 页`
+          `获取 ModelScope 第 ${page} 页`
         );
 
         const result = await searchPublicModels(
@@ -399,9 +592,8 @@ export async function syncCatalog(
         cachedReturnedCount = result.returnedCount;
 
         console.log(
-          `第 ${page} 页：原始返回 ${cachedReturnedCount} 个，` +
-          `有效模型 ${cachedModels.length} 个，` +
-          `模型总数 ${cachedTotalCount ?? "未知"}`
+          `第 ${page} 页：原始 ${cachedReturnedCount}，` +
+          `有效 ${cachedModels.length}`
         );
       }
 
@@ -452,6 +644,11 @@ export async function syncCatalog(
           model
         );
 
+        await clearFailure(
+          env,
+          model.id
+        );
+
         if (result) {
           saved++;
         }
@@ -459,18 +656,35 @@ export async function syncCatalog(
       } catch (error) {
         failed++;
 
+        const message = errorMessage(error);
+
         console.error(
           "模型检查失败:",
           model.id,
-          error instanceof Error
-            ? error.message
-            : String(error)
+          message
         );
+
+        try {
+          await recordFailure(
+            env,
+            model,
+            message
+          );
+        } catch (queueError) {
+          console.error(
+            "失败模型加入重试队列失败:",
+            model.id,
+            errorMessage(queueError)
+          );
+
+          // 如果队列写入失败，不推进 offset，
+          // 避免该模型永久丢失。
+          break;
+        }
       }
 
       scanned++;
       processed++;
-
       offset++;
 
       if (offset >= cachedModels.length) {
@@ -508,8 +722,7 @@ export async function syncCatalog(
 
     if (limitReached) {
       endingMessage =
-        `已达到 ModelScope OpenAPI 的分页边界，` +
-        `本轮最多检查前 ${MAX_API_RESULTS} 条模型记录。`;
+        `已达到分页边界，本轮最多扫描 ${MAX_API_RESULTS} 条模型记录。`;
     } else if (completed) {
       endingMessage =
         "本轮公开模型目录已遍历完成。";
@@ -519,7 +732,7 @@ export async function syncCatalog(
     }
 
     const message =
-      `本次扫描 ${scanned} 个模型，` +
+      `本次检查 ${scanned} 个模型，` +
       `收录 ${saved} 个，失败 ${failed} 个。` +
       endingMessage;
 
@@ -529,6 +742,7 @@ export async function syncCatalog(
       status,
       scanned,
       saved,
+      failed,
       message
     );
 
@@ -542,10 +756,7 @@ export async function syncCatalog(
     };
 
   } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : String(error);
+    const message = errorMessage(error);
 
     console.error(
       "同步任务失败:",
@@ -559,6 +770,7 @@ export async function syncCatalog(
         "failed",
         scanned,
         saved,
+        failed + 1,
         message
       );
     } catch (logError) {
