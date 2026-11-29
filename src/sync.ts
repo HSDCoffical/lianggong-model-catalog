@@ -8,9 +8,8 @@ import {
 // 魔搭每页获取 50 个模型
 const PAGE_SIZE = 50;
 
-// 每次 Worker 最多检查 15 个模型。
-// 给重定向和其他外部请求留出余量。
-const MAX_MODELS_PER_RUN = 15;
+// 每次最多检查 5 个模型，降低 Worker 子请求超限风险
+const MAX_MODELS_PER_RUN = 5;
 
 interface SyncProgress {
   page_number: number;
