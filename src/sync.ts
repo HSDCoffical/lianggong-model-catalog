@@ -5,30 +5,100 @@ import {
   getPublicModelFiles
 } from "./modelscope";
 
+// 魔搭每页获取 50 个模型
 const PAGE_SIZE = 50;
 
-// 初次测试先扫描 3 页。
-// 确认接口正常后，可以改成更大的值。
-const MAX_PAGES = 3;
+// 每次 Worker 最多检查 15 个模型。
+// 给重定向和其他外部请求留出余量。
+const MAX_MODELS_PER_RUN = 15;
 
-// 同时检查几个仓库，避免请求过于密集。
-const CONCURRENCY = 4;
+interface SyncProgress {
+  page_number: number;
+  model_offset: number;
+  completed: number;
+  cycle_started_at: string | null;
+}
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+// 初始化并读取扫描进度
+async function getProgress(env: Env): Promise<SyncProgress> {
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO sync_progress (
+      id,
+      page_number,
+      model_offset,
+      completed
+    )
+    VALUES (1, 1, 0, 0)
+  `).run();
+
+  const result = await env.DB.prepare(`
+    SELECT
+      page_number,
+      model_offset,
+      completed,
+      cycle_started_at
+    FROM sync_progress
+    WHERE id = 1
+  `).first<SyncProgress>();
+
+  if (!result) {
+    throw new Error("无法读取模型同步进度");
+  }
+
+  return result;
+}
+
+// 保存扫描进度
+async function updateProgress(
+  env: Env,
+  page: number,
+  offset: number,
+  completed: boolean,
+  cycleStartedAt: string
+): Promise<void> {
+  await env.DB.prepare(`
+    UPDATE sync_progress
+    SET
+      page_number = ?,
+      model_offset = ?,
+      completed = ?,
+      cycle_started_at = ?,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = 1
+  `).bind(
+    page,
+    offset,
+    completed ? 1 : 0,
+    cycleStartedAt
+  ).run();
+}
+
+// 保存模型信息
 async function saveModel(
   env: Env,
   model: ModelItem
 ): Promise<void> {
   const now = new Date().toISOString();
 
-  await env.DB.prepare(`
+  const modelStatement = env.DB.prepare(`
     INSERT INTO models (
-      id, name, owner, repo, description,
-      downloads, likes, license, tags,
-      model_url, has_gguf, updated_at, synced_at
+      id,
+      name,
+      owner,
+      repo,
+      description,
+      downloads,
+      likes,
+      license,
+      tags,
+      model_url,
+      has_gguf,
+      updated_at,
+      synced_at
     )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
@@ -59,11 +129,14 @@ async function saveModel(
     1,
     model.updated_at || null,
     now
-  ).run();
+  );
 
-  await env.DB.prepare(`
+  const statsStatement = env.DB.prepare(`
     INSERT INTO model_stats_daily (
-      model_id, downloads, likes, stat_date
+      model_id,
+      downloads,
+      likes,
+      stat_date
     )
     VALUES (?, ?, ?, ?)
 
@@ -75,33 +148,50 @@ async function saveModel(
     model.downloads || 0,
     model.likes || 0,
     today()
-  ).run();
+  );
+
+  await env.DB.batch([
+    modelStatement,
+    statsStatement
+  ]);
 }
 
+// 保存 GGUF 文件
 async function saveFiles(
   env: Env,
   modelId: string,
   files: ModelItem["files"]
 ): Promise<void> {
-  await env.DB.prepare(`
-    DELETE FROM model_files WHERE model_id = ?
-  `).bind(modelId).run();
+  const statements = [
+    env.DB.prepare(`
+      DELETE FROM model_files
+      WHERE model_id = ?
+    `).bind(modelId)
+  ];
 
   for (const file of files) {
-    await env.DB.prepare(`
-      INSERT OR REPLACE INTO model_files (
-        model_id, filename, size, download_url
+    statements.push(
+      env.DB.prepare(`
+        INSERT OR REPLACE INTO model_files (
+          model_id,
+          filename,
+          size,
+          download_url
+        )
+        VALUES (?, ?, ?, ?)
+      `).bind(
+        modelId,
+        file.filename,
+        file.size,
+        file.download_url
       )
-      VALUES (?, ?, ?, ?)
-    `).bind(
-      modelId,
-      file.filename,
-      file.size,
-      file.download_url
-    ).run();
+    );
   }
+
+  await env.DB.batch(statements);
 }
 
+// 写入同步日志
 async function saveSyncLog(
   env: Env,
   startedAt: string,
@@ -130,6 +220,7 @@ async function saveSyncLog(
   ).run();
 }
 
+// 检查单个模型
 async function processModel(
   env: Env,
   model: ModelItem
@@ -139,7 +230,7 @@ async function processModel(
     model
   );
 
-  // 没有 GGUF 文件的模型不收录。
+  // 只收录真正包含 GGUF 文件的模型
   if (files.length === 0) {
     return false;
   }
@@ -153,28 +244,106 @@ async function processModel(
   return true;
 }
 
-async function processBatch(
-  env: Env,
-  models: ModelItem[]
-): Promise<{
-  saved: number;
-  failed: number;
-}> {
+// 分批、可续扫的同步入口
+export async function syncCatalog(
+  env: Env
+): Promise<SyncResult> {
+  let scanned = 0;
   let saved = 0;
   let failed = 0;
-  let index = 0;
 
-  async function worker(): Promise<void> {
-    while (true) {
-      const current = index++;
+  const startedAt = new Date().toISOString();
+  const baseUrl =
+    env.MODELSCOPE_BASE_URL || "https://modelscope.cn";
 
-      if (current >= models.length) return;
+  try {
+    const progress = await getProgress(env);
 
-      const model = models[current];
+    let page = Number(progress.page_number) || 1;
+    let offset = Number(progress.model_offset) || 0;
+    let completed = Number(progress.completed) === 1;
+
+    // 上一轮已经结束，本次开启新一轮
+    let cycleStartedAt =
+      progress.cycle_started_at || startedAt;
+
+    if (completed) {
+      page = 1;
+      offset = 0;
+      completed = false;
+      cycleStartedAt = startedAt;
+
+      await updateProgress(
+        env,
+        page,
+        offset,
+        false,
+        cycleStartedAt
+      );
+    }
+
+    let processed = 0;
+
+    while (
+      processed < MAX_MODELS_PER_RUN &&
+      !completed
+    ) {
+      console.log(
+        `获取魔搭目录：第 ${page} 页，位置 ${offset}`
+      );
+
+      const models = await searchPublicModels(
+        baseUrl,
+        page
+      );
+
+      console.log(
+        `第 ${page} 页获取到 ${models.length} 个模型`
+      );
+
+      // 当前页没有模型，说明目录已经遍历结束
+      if (models.length === 0) {
+        completed = true;
+
+        await updateProgress(
+          env,
+          page,
+          offset,
+          true,
+          cycleStartedAt
+        );
+
+        break;
+      }
+
+      // 当前页已经检查完毕
+      if (offset >= models.length) {
+        if (models.length < PAGE_SIZE) {
+          completed = true;
+        } else {
+          page++;
+          offset = 0;
+        }
+
+        await updateProgress(
+          env,
+          page,
+          offset,
+          completed,
+          cycleStartedAt
+        );
+
+        continue;
+      }
+
+      const model = models[offset];
 
       try {
         const result = await processModel(env, model);
-        if (result) saved++;
+
+        if (result) {
+          saved++;
+        }
       } catch (error) {
         failed++;
 
@@ -186,58 +355,30 @@ async function processBatch(
             : String(error)
         );
       }
-    }
-  }
 
-  const workers = Array.from(
-    { length: Math.min(CONCURRENCY, models.length) },
-    () => worker()
-  );
+      scanned++;
+      processed++;
 
-  await Promise.all(workers);
+      // 当前模型处理完毕，推进游标
+      offset++;
 
-  return { saved, failed };
-}
-
-export async function syncCatalog(
-  env: Env
-): Promise<SyncResult> {
-  let scanned = 0;
-  let saved = 0;
-  let failed = 0;
-
-  const startedAt = new Date().toISOString();
-
-  const baseUrl =
-    env.MODELSCOPE_BASE_URL || "https://modelscope.cn";
-
-  try {
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      console.log(`开始获取魔搭模型目录，第 ${page} 页`);
-
-      const models = await searchPublicModels(
-        baseUrl,
-        page
-      );
-
-      console.log(
-        `第 ${page} 页获取到 ${models.length} 个模型`
-      );
-
-      if (models.length === 0) {
-        break;
+      if (offset >= models.length) {
+        if (models.length < PAGE_SIZE) {
+          completed = true;
+        } else {
+          page++;
+          offset = 0;
+        }
       }
 
-      scanned += models.length;
-
-      const result = await processBatch(env, models);
-
-      saved += result.saved;
-      failed += result.failed;
-
-      if (models.length < PAGE_SIZE) {
-        break;
-      }
+      // 每处理完一个模型就保存一次进度
+      await updateProgress(
+        env,
+        page,
+        offset,
+        completed,
+        cycleStartedAt
+      );
     }
 
     const status =
@@ -248,8 +389,13 @@ export async function syncCatalog(
           : "failed";
 
     const message =
-      `魔搭 GGUF 同步结束：扫描 ${scanned} 个，` +
-      `收录 ${saved} 个，失败 ${failed} 个。`;
+      `本次扫描 ${scanned} 个模型，` +
+      `收录 ${saved} 个，失败 ${failed} 个。` +
+      (
+        completed
+          ? "本轮公开模型目录已遍历完成。"
+          : `下次将从第 ${page} 页继续扫描。`
+      );
 
     await saveSyncLog(
       env,
@@ -260,12 +406,15 @@ export async function syncCatalog(
       message
     );
 
+    console.log(message);
+
     return {
       scanned,
       saved,
       failed,
       message
     };
+
   } catch (error) {
     const message =
       error instanceof Error
@@ -284,7 +433,10 @@ export async function syncCatalog(
         message
       );
     } catch (logError) {
-      console.error("写入同步日志失败:", logError);
+      console.error(
+        "写入同步日志失败:",
+        logError
+      );
     }
 
     return {
